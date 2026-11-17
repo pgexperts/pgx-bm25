@@ -122,23 +122,46 @@ def main():
           f"default_version={default_version} pg_floor={floor_major}")
 
     # PGXN requires a three-part semver; the control file carries the
-    # extension's two-part version. Pad rather than compare loosely, so a
-    # 1.0 -> 1.1 bump that forgets META.json is caught.
-    parts = default_version.split(".")
-    while len(parts) < 3:
-        parts.append("0")
-    semver = ".".join(parts)
+    # extension's two-part version. The third part is the release's own: a
+    # release that ships no SQL (1.0.1, which only added PG19 support) keeps
+    # default_version '1.0', because bumping it would demand an update script
+    # with nothing in it. So META.json must be a patch release OF the control
+    # version -- its leading parts equal default_version -- which still
+    # catches a 1.0 -> 1.1 bump that forgets META.json. A three-part
+    # default_version leaves no patch slot, so it must match exactly; a
+    # one-part one pads its minor with 0, so only the patch is free.
+    # Parts are PGXN semver numerals: ASCII, no leading zeros (str.isdigit
+    # would also admit "01" and non-ASCII digits).
+    base = default_version.split(".")
+    if len(base) == 1:
+        base.append("0")
+    patch_slots = max(0, 3 - len(base))
+    numeral = re.compile(r"0|[1-9][0-9]*")
+
+    def release_of_control(v):
+        if not isinstance(v, str):
+            return False
+        parts = v.split(".")
+        return bool(len(parts) == 3
+                    and all(numeral.fullmatch(p) for p in parts)
+                    and parts[:len(base)] == base
+                    and (patch_slots or parts == base))
+
+    want = ".".join(base) + ".N" * patch_slots
 
     # ---- META.json (PGXN distribution metadata) --------------------------
     print("META.json:")
     meta = json.loads(read(root, "META.json"))
     check("name", meta.get("name"), ext)
-    check("version", meta.get("version"), semver)
+    version = meta.get("version")
+    check(f"version {version!r} is a release of {want}",
+          release_of_control(version), True)
     provides = meta.get("provides", {})
     check("provides keys", sorted(provides), [ext])
     entry = provides.get(ext, {})
     check("provides.file", entry.get("file"), data)
-    check("provides.version", entry.get("version"), semver)
+    # One distribution, one extension: the two versions move together.
+    check("provides.version", entry.get("version"), version)
     # The original defect was a provides->file naming a script not in the
     # tarball, so existence is checked, not just the string.
     script_exists = os.path.isfile(os.path.join(root, entry.get("file") or ""))
@@ -165,7 +188,14 @@ def main():
     print(".pgx-build.yml:")
     pgx = flat_yaml(read(root, ".pgx-build.yml"))
     check("name", pgx.get("name"), ext)
-    check("version", pgx.get("version"), default_version)
+    # The PGX/PGDG packages are built from this file and labelled with this
+    # version, so it is the RELEASE version (META.json's), not the SQL
+    # default_version: a no-SQL patch release (1.0.1) must not ship packages
+    # labelled 1.0. Tying it to META.json, which is itself held to a release
+    # of default_version above, keeps all three in step without a second
+    # copy of that rule. flat_yaml yields a string or None, so a missing key
+    # or any spelling other than META.json's exact string fails here.
+    check("version (= META.json version)", pgx.get("version"), version)
     check("pgversions", pgx.get("pgversions"), f"{floor_major}+")
 
     # ---- no pre-rebrand identity left in the live packaging surface ------

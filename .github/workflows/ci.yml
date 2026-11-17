@@ -59,46 +59,32 @@ permissions:
 jobs:
   build-and-test:
     # Explicit job name (issue #236). Without it, the UI derives a matrix job's
-    # name from whichever matrix keys are present in that COMBINATION -- the
-    # 17/18 legs only ever carry `pg`, so they already render as "(17)"/"(18)"
-    # and an `include`-only key added for a different leg does not touch that.
-    # Still pinned explicitly rather than relied on, because that naming rule
-    # is a UI behaviour, not a documented contract: this keeps the 17/18 check
-    # names ("build-and-test (17)", "build-and-test (18)") stable for branch
-    # protection even if that behaviour ever changed, and gives the beta leg a
-    # name that says why it is not required.
-    name: build-and-test (${{ matrix.pg }}${{ matrix.experimental && ', experimental' || '' }})
+    # name from whichever matrix keys are present in that COMBINATION, and that
+    # naming rule is a UI behaviour, not a documented contract. Pinning it keeps
+    # the check names ("build-and-test (17)" ... "(19)") stable for anything
+    # that refers to them, even if a leg ever gains an extra matrix key.
+    name: build-and-test (${{ matrix.pg }})
     runs-on: ubuntu-latest
     # A wedged installcheck (a scan that never returns, a cluster that never comes
     # up) otherwise burns the 6-hour default before anyone notices. Generous
     # enough that a slow runner is never the reason a leg goes red.
     timeout-minutes: 30
-    # continue-on-error is false (absent) for 17/18 -- matrix.experimental is
-    # undefined for those legs, so the comparison is false -- and true only for
-    # the PG19 leg `include` adds below. This is what makes PG19 "non-blocking":
-    # a red run still shows in the checks list (for visibility) but cannot fail
-    # the required-checks gate the way a plain job failure would.
-    continue-on-error: ${{ matrix.experimental == true }}
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
-        # PG19 (issue #236). apt.postgresql.org carries it pre-GA as 19~beta4
-        # in its own numbered component (`19`), not yet in `main`, and it is
-        # ahead of two header-level changes this extension has to track:
-        # funcapi.h no longer pulls in utils/tuplestore.h transitively, and
-        # PointerIsValid was removed from c.h (see bm25_handler.c and every
-        # file that gained an explicit utils/tuplestore.h include for this
-        # issue). A beta can also fail for ITS OWN pre-release bugs that have
-        # nothing to do with this extension, which is the real reason this
-        # leg must not gate merges -- `experimental: true` is read by
-        # continue-on-error above. `include` (rather than adding 19 to the
-        # `pg` list) is what keeps this key absent, and so falsy, on 17/18.
-        # Flip to a plain `pg: [17, 18, 19]` entry and drop the now-redundant
-        # `19` apt component below once PG19 reaches GA and lands in `main`.
-        include:
-          - pg: 19
-            experimental: true
+        # Every supported major gates (pgx-bm25#2). PG19 was a non-gating
+        # `experimental` leg through its betas (issue #236), because a
+        # pre-release can fail for its own bugs; it became a supported major
+        # for the 1.0.1 release, before GA, so the PGDG packages for 19 could
+        # ship it. Until 19.0 reaches apt.postgresql.org's `main` this leg runs
+        # the release candidate from the `19` component (see the install step).
+        # A red 19 leg is a release blocker, not noise: if the candidate's
+        # own bug is the cause, that is reported upstream, not hidden here.
+        # PG19 is ahead of 17/18 on several header-level changes this
+        # extension tracks (dropped transitive includes, removed macros; the
+        # list is in ARCHITECTURE.md's CI notes), so a file that compiles clean
+        # on 17/18 can still break here.
+        pg: [17, 18, 19]
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -757,12 +743,13 @@ jobs:
       #
       # The trailing `${{ matrix.pg }}` component (issue #236) is what makes
       # PG19 installable at all: apt.postgresql.org carries a pre-GA major in
-      # its OWN numbered component, not in `main`. It is a no-op for 17/18 --
-      # both are released majors and apt.postgresql.org still serves them from
-      # `main`, so `main 17`/`main 18` just point apt at one extra, redundant
-      # package index -- so one line covers all three legs rather than
-      # forking this step on matrix.experimental. Drop this component once
-      # PG19 reaches GA and moves into `main` (see the matrix comment above).
+      # its OWN numbered component, not in `main`. apt takes the newest 19
+      # package there unpinned, so this leg can move to a later candidate
+      # before hardening/asan's pinned pg_ver is bumped to match. It is
+      # a no-op for 17/18 -- both are released majors served from `main`, so
+      # `main 17`/`main 18` just point apt at one extra, redundant package
+      # index -- so one line covers every leg rather than forking this step per
+      # major. Drop this component once 19.0 lands in `main`.
       - name: Install PostgreSQL ${{ matrix.pg }} and dev headers
         run: |
           sudo sh -c 'echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main ${{ matrix.pg }}" \
@@ -796,8 +783,8 @@ jobs:
       # to this line with a note saying which compiler forced it. Do not delete
       # the gate.
       #
-      # On BOTH matrix legs, because the warning may come from a server header we
-      # do not control and PG 17 and PG 18 ship different ones.
+      # On EVERY matrix leg, because the warning may come from a server header we
+      # do not control and each major ships different ones.
       - name: Build and install
         run: |
           make PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config COPT=-Werror
@@ -892,10 +879,19 @@ jobs:
       # there, with N equal to the number of t/*.pl files. `set -o pipefail` is what
       # keeps make's failure visible through the tee (GitHub's `bash -e` has no
       # pipefail of its own, ADR 0070).
+      #
+      # `-v ${{ matrix.pg }}` is required, not cosmetic. Without it pg_virtualenv
+      # creates its cluster from the NEWEST major under /usr/lib/postgresql, and
+      # the runner image can preinstall a newer major than this leg's (ubuntu-26.04
+      # ships PG18): the 17 leg then ran a 18/regress cluster against an extension
+      # installed with 17's pg_config, and every suite failed "extension
+      # bm25_native is not available". The previous image preinstalled a major
+      # older than every leg, which is what hid this; the 19 leg is unaffected only
+      # because 19 is the newest major installed.
       - name: Run regression and TAP tests (gating)
         run: |
           set -o pipefail
-          pg_virtualenv make \
+          pg_virtualenv -v ${{ matrix.pg }} make \
             PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
             installcheck 2>&1 | tee installcheck.log \
           || { cat regression.diffs 2>/dev/null || true; \
@@ -1056,9 +1052,16 @@ jobs:
   # are not: an Assert is a property of the server's code, and #244's PG19 buffer
   # re-lock assert was caught only by a hand-built cassert PG19. PG17 is the
   # supported floor and had no assert run at all. Bump each pg_ver when a new minor
-  # ships; the cache key carries it, so a bump is a one-time source build. A PG19
-  # beta cassert leg is a deliberate residual (#309 D28): a beta can assert on its
-  # own bugs, and build-and-test already carries PG19 as a non-gating leg.
+  # ships; the cache key carries it, so a bump is a one-time source build.
+  #
+  # PG19 joined as a supported major before GA (pgx-bm25#2), which retires the
+  # #309 D28 residual (no cassert run on a pre-release). Its leg runs the newest
+  # pre-release tarball, 19rc2; bump it to "19.0" at GA. A pre-release can assert
+  # on ITS OWN bugs: if this leg does, that is reported upstream, not worked
+  # around here or demoted to non-gating. pg_ver is only ever spliced into the
+  # tarball URL, the unpacked directory name and the cache key, all of which
+  # follow the release's own spelling, so a dotless "19rc2" needs no special
+  # case.
   #
   # WAL CONSISTENCY (#309 CI-01). Every bm25 page write is Generic WAL, whose rmgr
   # has a mask function, so wal_consistency_checking makes REDO compare each page
@@ -1089,7 +1092,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_ver: ["17.11", "18.6"]
+        pg_ver: ["17.11", "18.6", "19rc2"]
     env:
       PG_VER: ${{ matrix.pg_ver }}
       PG_PREFIX: ${{ github.workspace }}/pg-cassert
@@ -1189,7 +1192,7 @@ jobs:
   # cluster, which perturbs collation as well as ctype, is 92/92.)
   #
   # PG 18 only: the property is analyzer-level and version-independent, and
-  # build-and-test already covers both server versions under C.
+  # build-and-test already covers every supported major under C.
   #
   # SCOPE, precisely: the pg_regress half runs on this cluster. The TAP half does
   # NOT -- PostgreSQL::Test::Cluster->init runs its own `initdb --no-sync --pgdata
@@ -1279,7 +1282,7 @@ jobs:
   # job starts itself (the folding-collation job's shape). The TAP half is left out
   # for the reason that job gives: every t/*.pl initdbs its own cluster, which
   # would not see this setting. PG 18 only; plan choice here is not
-  # version-specific, and build-and-test covers both server versions.
+  # version-specific, and build-and-test covers every supported major.
   autovacuum-off:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1366,7 +1369,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_ver: ["17.11", "18.6"]
+        pg_ver: ["17.11", "18.6", "19rc2"]
     env:
       PG_VER: ${{ matrix.pg_ver }}
       PG_PREFIX: ${{ github.workspace }}/pg-cassert

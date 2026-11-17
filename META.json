@@ -1,7 +1,7 @@
 {
   "name": "bm25_native",
   "abstract": "Native BM25 ranked full-text index access method",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "maintainer": "Christophe Pettus <christophe.pettus@pgexperts.com>",
   "license": "postgresql",
   "release_status": "stable",
@@ -10,7 +10,7 @@
       "requires": { "PostgreSQL": "17.0.0" }
     }
   },
-  "provides": { "bm25_native": { "file": "bm25_native--1.0.sql", "version": "1.0.0" } },
+  "provides": { "bm25_native": { "file": "bm25_native--1.0.sql", "version": "1.0.1" } },
   "resources": {
     "repository": {
       "url": "https://github.com/pgexperts/pgx-bm25.git",

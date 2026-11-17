@@ -12,7 +12,7 @@ design decisions, with the alternatives rejected, are recorded in
 ## What this is
 
 A PostgreSQL **custom index access method** (`USING bm25_native`) that implements Okapi
-BM25 ranked full-text search. Pure C against stock PostgreSQL 17/18 server
+BM25 ranked full-text search. Pure C against stock PostgreSQL 17/18/19 server
 headers via PGXS. The entire index lives in the index relation's own pages, so
 crash recovery and physical replication come from core. Three hard constraints
 shape everything (see THEORY §2): **Generic WAL only** (no custom rmgr), **no
@@ -464,7 +464,8 @@ scripts are frozen:** `bm25_native--1.0.sql` is pinned by sha256 in
 `test/check_packaging_identity.py`, so any SQL change after 1.0.0 goes into a new
 `bm25_native--1.0--X.sql` update script, never into the 1.0 script. That release also
 adds the script to the Makefile's `DATA`, bumps `default_version` and META.json's
-`version`/`provides.version` together (the same packaging check ties them), and adds
+`version`/`provides.version` and `.pgx-build.yml`'s `version` together (the same
+packaging check ties them), and adds
 every script it ships to `RELEASED_SCRIPTS` (ADR 0009 addendum of 2026-10-06). The
 check runs in CI, which is dispatched manually (ADR 0106), so an edit fails the next
 CI run, not the commit.
@@ -983,7 +984,7 @@ single-rounding FMA — which would let the bound's and the exhaustive scorer's
 structurally-identical expressions round DIFFERENTLY (1 ULP apart at the coincidence
 boundary) on different compilers, passing on one CI compiler and failing on another.
 This combination is what makes WAND == exhaustive **bit-identical**, not merely close,
-and portable across CI's PG 17/18 × compiler matrix.
+and portable across CI's PG 17/18/19 × compiler matrix.
 
 **Tests.** `sql/43_wand_parity.sql` (the bound dominates the real per-posting
 contribution; WAND == exhaustive incl. BM25F multi-term + over-pull);
@@ -1734,7 +1735,7 @@ non-assert CI. THEORY §3–§5 explain *why* each holds.
   never-initialized zero page (crash after relation-extend, before the page-init WAL
   commits) has `pd_special == 0`, which trips `PageGetSpecialPointer`'s assert inside
   `BM25PageGetOpaque` — only on a cassert build. The `hardening` CI job (source-built
-  cassert + UBSan PG 17 and 18, full SQL + TAP `installcheck`) now exercises exactly these
+  cassert + UBSan PG 17, 18 and 19, full SQL + TAP `installcheck`) now exercises exactly these
   reclamation/crash paths under asserts; still test them against a cassert PostgreSQL
   locally when touching page lifecycle (`docs/adr/0008-cassert-ubsan-ci.md`).
 - **Retired pages are unflagged at swap (handled).** The in-swap retire helper
@@ -1995,7 +1996,11 @@ non-assert CI. THEORY §3–§5 explain *why* each holds.
   `test/check_packaging_identity.py` (first step of `build-and-test`), which DERIVES the expected
   identity from `Makefile` (`EXTENSION`/`DATA`), `bm25_native.control` (`default_version`) and the
   `#if PG_VERSION_NUM < …` `#error` guard in `src/bm25.h` — so a version or floor bump fails the
-  gate until the manifests follow. Its rebrand-residue scan is deliberately scoped to the
+  gate until the manifests follow. META.json's version is the release's: it must be a patch
+  release OF `default_version` (`1.0.N` over `'1.0'`), with `provides.version` and
+  `.pgx-build.yml`'s `version` equal to it (the PGX/PGDG packages are labelled from the latter),
+  so a release that ships no SQL (1.0.1, PG19 support) bumps the two manifests alone and no
+  update script is needed. Its rebrand-residue scan is deliberately scoped to the
   packaging files: the old identity is preserved on purpose in ADR bodies, in the upgrade-script
   reference below, and in the plan archives under `docs/`.
   `docs/adr/0052-packaging-identity-is-gated.md`.
@@ -2149,6 +2154,11 @@ what can be gated; everything else is a documented review rule.
   Local dev here uses `/usr/local/pgsql/bin/pg_config` (PostgreSQL 18.3); a
   running cluster is reached via `PGHOST=<repo>/_localtest PGPORT=55432`.
 - Build / install: `make PG_CONFIG=… [install]`.
+- Publishing a release (ADR 0127): the public repo `pgexperts/pgx-bm25` gets ONE new
+  commit per release, appended on top of the previous release commit and **never
+  force-pushed**. Its tree is a private `main` commit with a green CI run on that exact
+  commit, minus `docs/superpowers/`. A checkout with the `public` remote needs
+  `gh repo set-default pgexperts/bm25_native` or `gh workflow run` fails.
 - SQL regression: `PGHOST=… PGPORT=… make PG_CONFIG=… installcheck`.
   Always confirm the trailing `# All N tests passed.` — that line is the authority on how
   many suites there are, which is why neither this bullet nor `README.md` states a count:
@@ -2314,15 +2324,16 @@ what can be gated; everything else is a documented review rule.
   post-recovery), and the conformance replica suite `t/008_conformance.pl`
   (a §1a-shape primary→standby asserting a ranked fan-out + phrase + snippet query is
   byte-identical on both nodes).
-- CI (`.github/workflows/ci.yml`) runs build + SQL regression + TAP on PG 17/18
+- CI (`.github/workflows/ci.yml`) runs build + SQL regression + TAP on PG 17/18/19
   via `pg_virtualenv`, with `COPT=-Werror` so a compiler warning fails the build
   (`docs/adr/0056`); a `hardening` job repeats `installcheck` under cassert +
-  UBSan (`docs/adr/0008`), as a matrix over the current minor of PG 17 and 18 (17.11 and
-  18.6; bump `pg_ver` when a minor ships), with `wal_consistency_checking = 'all'`: TAP
+  UBSan (`docs/adr/0008`), as a matrix over the current minor of PG 17, 18 and 19 (17.11,
+  18.6 and the pre-release 19rc2; bump `pg_ver` when a minor ships, and 19rc2 to 19.0 at
+  GA), with `wal_consistency_checking = 'all'`: TAP
   nodes get it through `TEMP_CONFIG`, and the pg_regress cluster streams to a synchronous
   standby (`ci/wal_check_standby.sh`, `remote_apply`, a script-owned slot cap and a
   watchdog) that replays the whole run and must end without "inconsistent page found"
-  (`docs/adr/0074`'s 2026-10-05 addendum); an `asan` job, on the same two minors, repeats it (SQL + TAP) with the
+  (`docs/adr/0074`'s 2026-10-05 addendum); an `asan` job, on the same three versions, repeats it (SQL + TAP) with the
   extension built under AddressSanitizer and `libasan` preloaded into the
   non-instrumented cassert postmaster, after a canary proves the module really
   is instrumented (`docs/adr/0090` — UBSan and cassert's allocator checks cannot
@@ -2352,30 +2363,30 @@ what can be gated; everything else is a documented review rule.
   (#242) reruns the SQL suites with autovacuum disabled, so a check whose
   correctness depends on which plan the planner picks (a stats-less table
   plans differently from a stats-having one) cannot hide behind CI's default
-  autovacuum-on plan the way `sql/53` did before the fix. A non-blocking
-  `build-and-test (19, experimental)` leg (issue #236; `continue-on-error`
-  keyed off `matrix.experimental`, with an explicit job `name:` so the 17/18
-  check names cannot shift) runs the same build and `installcheck` (SQL + TAP)
-  as 17/18 against apt.postgresql.org's PG19 pre-GA package: it cannot fail
-  the required-checks gate, since a pre-GA beta can regress for reasons
-  unrelated to this extension. `sql/70_distance_volatility` used to fail on
+  autovacuum-on plan the way `sql/53` did before the fix. PG19 is a
+  supported, gating major (pgx-bm25#2, for 1.0.1). It was a non-gating
+  `experimental` leg through its betas (issue #236); its `build-and-test (19)`
+  leg installs from apt.postgresql.org's `19` component, which carries the
+  pre-GA release candidate until 19.0 lands in `main`, and a red 19 leg is a
+  release blocker even when the candidate's own bug is the cause.
+  `sql/70_distance_volatility` used to fail on
   it: PG19 added `parser_errposition()` to the "functions in index expression
   must be marked IMMUTABLE" ereport in `indexcmds.c`, so the pinned output
   lacked PG19's LINE/caret annotation. The suite now renders those two errors
   through `pg_temp.err_of()` (SQLSTATE and message, identical on every major;
   `\set VERBOSITY terse` does not work, libpq still appends " at character N",
   #251). That one `installcheck` invocation runs the SQL suites first, so a
-  diff in any of them stops `make` before the TAP suites run on this leg. PG19 dropped two transitive includes `-Werror` depends on:
+  diff in any of them stops `make` before the TAP suites run. PG19 dropped two transitive includes `-Werror` depends on:
   `funcapi.h` no longer pulls in `utils/tuplestore.h` (nine files calling
   `tuplestore_begin_heap`/`putvalues` now include it directly), and
   `storage/lmgr.h` no longer pulls in `storage/lock.h` (needed in
   `bm25_handler.c` for the `debug_pause` advisory-lock calls); a file compiled
-  clean on 17/18 by relying on either transitive include silently breaks the
-  PG19 leg. `PointerIsValid` was also removed from `c.h`; the portable
+  clean on 17/18 by relying on either transitive include breaks the
+  PG19 legs. `PointerIsValid` was also removed from `c.h`; the portable
   replacement is `DatumGetPointer(x) != NULL`. Build, SQL regression, TAP,
   `hardening`, `asan`, `folding-collation` and `autovacuum-off` all gate the
   workflow run — note `main` has no branch-protection rule, so a red run does
-  not mechanically block a merge. `build-and-test (19, experimental)` never gates it. Static steps
+  not mechanically block a merge. Static steps
   in build-and-test also gate: the interrupt-check floors and `ci/check_scan_scratch.py`
   count calls with comments and strings blanked (`ci/count_calls.py`), and
   `test/check_owned_gate_coverage.py` fails if `sql/63` misses an owned-gate caller (or
@@ -2387,8 +2398,8 @@ what can be gated; everything else is a documented review rule.
   planner will not build an incremental-sort path over an `amcanorderbyop`
   index, so the `&@@` ranked-tiebreak ordering (`ORDER BY x &@@ q, <tiebreak>`)
   collapses onto the tiebreak column on 16; `src/bm25.h` enforces this with a
-  build-time `#error` below `PG_VERSION_NUM 170000`. PG19 is tested
-  non-blocking, not yet supported.
+  build-time `#error` below `PG_VERSION_NUM 170000`. Supported majors are
+  17, 18 and 19; there is no upper-bound guard.
 
 ## Phase 4 design notes (implemented)
 

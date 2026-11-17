@@ -1,6 +1,6 @@
 name: bm25_native
 package_basename: bm25-native
-version: "1.0"
+version: "1.0.1"
 # 17+, not 16+: src/bm25.h has a HARD #error floor at PG_VERSION_NUM < 170000
 # (PG16's planner will not build an incremental-sort path over an
 # amcanorderbyop index). Advertising 16+ does not get a PG16 user a working
