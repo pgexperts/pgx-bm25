@@ -169,6 +169,37 @@ on the merged layout, so it is again a cost worth measuring. On the merged layou
 No `ms` baseline is recorded yet: the local build is cassert, and a baseline
 needs an optimized build on real hardware.
 
+## Landed: CJK tokenizer build and query cost
+
+`cjk_build_query.sh` compares `tokenizer = 'cjk'` with the default tokenizer on
+one synthetic corpus: `CREATE INDEX` wall clock, `pg_relation_size` of the index,
+and the latency of a ranked top-10 query for a frequent word, a rare word and a
+two-word OR. The corpus is space-separated 2-4 character Han words from a
+1000-word vocabulary with a cubic skew (a few very common words, a long rare
+tail), 15 words per document, chosen by a hash of the document and slot so every run
+and both tokenizers see the same text. It is spaced on purpose: an unspaced clause is a single run under the
+standard tokenizer, so the same text indexes under both only when it has spaces.
+Under `cjk` each word is stored as its overlapping bigrams (a word of `n`
+characters is `n - 1` terms), which is the extra index work and size the option
+costs. The two modes answer different row sets by design (a whole word against a
+bigram set), so only latency and size are comparable, not result counts. Build and
+query times are each the minimum of `reps` runs.
+
+```bash
+PGHOST=... PGPORT=... ./bench/cjk_build_query.sh [ndocs=20000] [reps=3]
+```
+
+Output is CSV (`tokenizer,metric,query,value`, with `metric` one of `build_ms`,
+`index_bytes`, `query_ms`) on stdout, preceded by a `#`-prefixed metadata line.
+The script makes its own UTF8 database (`cjk` is refused in any other encoding), so
+the cluster's default encoding does not matter.
+
+**Observed shape** (2,000 docs, PG 18.6, local run): the `cjk` index is about 1.6x the
+size of the standard one (425,984 against 262,144 bytes). Index size is deterministic
+for a given corpus, so a single run is enough to record it. No build or query timings
+are recorded: the single-rep runs made so far did not reproduce, and a citable number
+needs the script's default size, 3 reps, on real hardware.
+
 ## Ranking quality (NDCG): not here, by design
 
 Ranking-quality regression testing lives in `sql/57_ranking_quality.sql`
@@ -177,6 +208,34 @@ Ranking-quality regression testing lives in `sql/57_ranking_quality.sql`
 `bench/` — NDCG on a fixed corpus has no timing component, so a regression in
 it is a correctness bug rather than the kind of noisy wall-clock measurement
 this directory's report-only policy exists to protect CI from.
+
+## Landed: maximal document append (format v10)
+
+`max_doc_append.sh` measures what ADR 0133's raised document ceiling
+(`BM25_DOC_TOKEN_LIMIT`, 1,048,575 tokens) costs an INSERT: one timed append of a
+document at the ceiling, for three shapes (`flood`, one term in every slot;
+`prose`, a skewed draw from 5,000 words; `distinct`, every token a different
+term), into a fresh index with no opportunistic seal. A second session inserts
+short rows into the same index for as long as the big INSERT runs, timing each
+in the server; its slowest insert is the wait the big append imposed on other
+writers, since the append writes its records holding the index's metapage lock.
+Each value is the minimum over `reps` runs.
+
+```bash
+PGHOST=... PGPORT=... ./bench/max_doc_append.sh [reps=3] [ntokens=1048575]
+```
+
+Output is CSV (`shape,metric,value`, with `metric` one of `append_ms`,
+`concurrent_max_ms`, `concurrent_p50_ms`, `concurrent_inserts`) on stdout,
+preceded by a `#`-prefixed metadata line.
+
+**Observed shape** (PG 18.6 local cassert build, 3 reps, so the numbers are an
+upper bound on an optimized build): the append took 237 ms (`flood`), 232 ms
+(`prose`) and 568 ms (`distinct`). The concurrent writer's median insert stayed
+at 0.008 ms; its slowest waited 2.4 ms, 6.4 ms and 133 ms. Most of an append is
+analysis, done before the lock is taken; only the write of its records holds
+other writers back, and that grows with the number of distinct entries. No
+baseline is recorded: the build is cassert.
 
 ## Baselines
 
@@ -190,7 +249,7 @@ numbers (see below).
 
 ## CI coverage
 
-A report-only `bench` job in `.github/workflows/ci.yml` runs all four
+A report-only `bench` job in `.github/workflows/ci.yml` runs all six
 scripts above on every CI run. CI is triggered manually (`gh workflow run CI --ref main`)
 once a block of work has landed; `docs/adr/0070-ci-triggers-and-latency-suites.md` records the
 earlier push/PR trigger,
@@ -204,10 +263,13 @@ and never compared against those files.
 
 To keep the job cheap, it scales each script down from its own defaults via
 each script's own CLI arguments: `wand_vs_exhaustive.sh` and
-`wand_global_ub.sh` run at 2,000 docs x 1 rep (vs. the 100k x 3 default) and
+`wand_global_ub.sh` run at 2,000 docs x 1 rep (vs. the 100k x 3 default),
+`cjk_build_query.sh` at 2,000 docs x 1 rep (vs. 20k x 3), and
 `decoupled_score_hash.sh` /
 `index_build.sh` at 1 rep (their corpus sizes and scale sweep are fixed in
 the scripts, so `index_build.sh`'s 1M-doc cell still runs once per CI run).
+`max_doc_append.sh` runs at 1 rep with its default document size, because the
+size is what it measures.
 None of that is a trustworthy performance number by itself -- it is a
 much smaller corpus on a shared runner, run once. A real, citable number
 for the "Observed shape" notes above, or for updating a baseline, still

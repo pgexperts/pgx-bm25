@@ -120,7 +120,13 @@ bm25_merge_select(const BM25SegCatEntry *segs, uint32 nsegs, bool *chosen)
 
     for (i = 0; i < nsegs; i++)
         chosen[i] = false;
-    if (nsegs < 2)
+    /* Not "fewer than two" (#399): a LONE segment past the tombstone threshold is
+     * rewritten too. Rule (a) and the single-pick rule below already rewrite one
+     * tombstoned segment alone when it has company; refusing it when it has none left
+     * an index of one segment carrying its deleted rows' lengths in avgdl and their
+     * documents in N for good. Rules (b) and (c) need more segments than one, so for a
+     * lone segment only the tombstone rewrite can fire. */
+    if (nsegs == 0)
         return 0;
 
     memset(layer_count, 0, sizeof(layer_count));

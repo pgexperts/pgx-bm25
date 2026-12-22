@@ -7,8 +7,8 @@
 -- consecutive records that all carry the same TID, the later ones flagged
 -- BM25_PENDING_DOC_CONT, and the drain accumulates them into one accumulator doc. This
 -- suite was originally written to PIN the ceiling; it now pins its removal, the two
--- narrower limits that replace it, and the properties the multi-part path could plausibly
--- get wrong.
+-- narrower limits that replaced it (one of which, the per-entry limit, v9 removed in turn),
+-- and the properties the multi-part path could plausibly get wrong.
 --
 -- The exact numbers here are BLCKSZ-dependent (capacity is 8144 at the default 8 KB) and
 -- would need re-blessing on a non-default-BLCKSZ build, as would much of the tree.
@@ -257,25 +257,35 @@ SELECT count(*) AS no_cross_attribution_sealed FROM pdcf WHERE a @@@ 'a:fb00400'
 (1 row)
 
 -- ---------------------------------------------------------------- residual limits
--- Two narrower limits replace the page ceiling, and both must still fail LOUDLY.
+-- Two narrower limits replaced the page ceiling. The token ceiling (1) must still fail
+-- LOUDLY; the per-entry limit (2) is gone since v9, and its case now pins the removal.
 --
--- (1) Total tokens must fit uint16, because BM25PendingTermEntry.tf is 16 bits on disk.
--- This is also what keeps H7/#47's tf-wrap unreachable now that the page bound is gone:
--- a term occurring 65536 times would wrap tf to 0, yielding an empty position blob and an
--- ACCEPTED document carrying tf = 0 -- present in the table, unfindable through the index.
-INSERT INTO pdc SELECT 99, trim(repeat('alpha ', 65536));
+-- (1) The per-document token ceiling. It was 65,535, the width of the entry's on-disk tf,
+-- until v9 let an entry be written as pieces; since v10 it is 1,048,575, a bound on memory
+-- and on the append's lock hold (ADR 0133). One token past it is refused loudly.
+INSERT INTO pdc SELECT 99, trim(repeat('alpha ', 1048576));
 ERROR:  bm25: document has too many tokens for the pending list
-DETAIL:  The document has 65536 tokens; the limit is 65535, because a pending term entry stores its term frequency in 16 bits.
-HINT:  Since format v7 a document may span pending pages, so this is no longer the old one-page ceiling. What remains is a token-count limit (16-bit term frequency) and a requirement that one (field, term) entry with its positions fit a single page. Reduce the document's token count, or split it across rows.
-SELECT count(*) AS wrap_doc_absent FROM pdc WHERE id = 99;
- wrap_doc_absent 
------------------
-               0
+DETAIL:  The document has at least 1048576 tokens; the limit is 1048575.
+HINT:  The limit is on a document's token count, summed across its indexed columns, and CREATE INDEX enforces the same one. Reduce the document's token count, or split it across rows.
+SELECT count(*) AS over_ceiling_doc_absent FROM pdc WHERE id = 99;
+ over_ceiling_doc_absent 
+-------------------------
+                       0
 (1 row)
 
--- Just inside the cap IS accepted, provided no single entry gets too big — so spread the
--- tokens over distinct terms. 65000 distinct 8-byte stems is ~1.5 MB of pending records,
--- roughly 200 parts, which is also the deepest spanning case in the suite.
+-- 65,536 occurrences of one term, the old ceiling plus one, are accepted. They are also
+-- H7/#47's tf-wrap shape -- 65536 wrapped a uint16 tf to 0, accepting a document the
+-- index could not find -- which the uint32 counters now exclude (sql/68 pins its tf
+-- after a seal).
+INSERT INTO pdc SELECT 96, trim(repeat('wrapq ', 65536));
+SELECT array_agg(id ORDER BY id) AS old_ceiling_plus_one_found FROM pdc WHERE body @@@ 'wrapq';
+ old_ceiling_plus_one_found 
+----------------------------
+ {96}
+(1 row)
+
+-- A document of many distinct terms. 65000 distinct 8-byte stems is ~1.5 MB of pending
+-- records, roughly 200 parts.
 INSERT INTO pdc SELECT 98, (SELECT string_agg('tk'||lpad(g::text,6,'0'), ' ')
                             FROM generate_series(1, 65000) g);
 SELECT array_agg(id ORDER BY id) AS deep_span_first FROM pdc WHERE body @@@ 'tk000001';
@@ -296,22 +306,25 @@ SELECT array_agg(id ORDER BY id) AS deep_span_mid   FROM pdc WHERE body @@@ 'tk0
  {98}
 (1 row)
 
--- (2) One (field, term) entry with its position blob must fit a page: an entry's term
--- bytes and positions are contiguous, so this one genuinely cannot be split. Reachable
--- with a high-MULTIPLICITY term rather than a long document -- 20000 occurrences of one
--- term encode to a position blob past a page. Note this fires BEFORE limit (1) is
--- relevant: the two limits catch different shapes, repeated vs distinct.
+-- (2) One (field, term) entry with its position blob used to have to fit a page, so
+-- 20000 occurrences of one term -- a position blob past a page -- were refused at INSERT
+-- while CREATE INDEX indexed the same row. Since v9 such an entry is written as several
+-- same-term pieces (ADR 0131), so the row is ACCEPTED and found; sql/159 covers the
+-- piece layout, scoring and phrases.
 INSERT INTO pdc SELECT 97, trim(repeat('gamma ', 20000));
-ERROR:  bm25: pending term entry too large for a page
-DETAIL:  One (field, term) entry needs 20016 bytes (term 5 bytes, 20000 positions in 20000 bytes) and a document header needs 48; a page holds 8144.
-HINT:  Since format v7 a document may span pending pages, so this is no longer the old one-page ceiling. What remains is a token-count limit (16-bit term frequency) and a requirement that one (field, term) entry with its positions fit a single page. Reduce the document's token count, or split it across rows.
-SELECT count(*) AS oversize_entry_absent FROM pdc WHERE id = 97;
- oversize_entry_absent 
------------------------
-                     0
+SELECT count(*) AS oversize_entry_present FROM pdc WHERE id = 97;
+ oversize_entry_present 
+------------------------
+                      1
 (1 row)
 
--- The index is still healthy after both refusals.
+SELECT array_agg(id ORDER BY id) AS oversize_entry_found FROM pdc WHERE body @@@ 'gamma';
+ oversize_entry_found 
+----------------------
+ {97}
+(1 row)
+
+-- The index is still healthy after the refusal and the split entry.
 SELECT array_agg(id ORDER BY id) AS healthy_after_refusals FROM pdc WHERE body @@@ 'wr00380';
  healthy_after_refusals 
 ------------------------

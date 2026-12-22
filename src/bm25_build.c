@@ -144,38 +144,42 @@ bm25_build_callback(Relation index, ItemPointer tid, Datum *values,
         if (isnull[f])
             continue;
         t = DatumGetTextPP(values[f]);
-        ntok = bm25_analyze(&bs->cfg, VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t), &toks);
+        ntok = bm25_analyze_limited(&bs->cfg, VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t),
+                                    (int) (BM25_DOC_TOKEN_LIMIT - doc_tok), &toks);
 
         /* The SAME per-document token ceiling the INSERT path applies (#158).
          *
-         * bm25_pending_append_multi rejects a document above PG_UINT16_MAX tokens
-         * because BM25PendingTermEntry.tf is uint16 on disk. ambuild bypasses the
-         * pending list entirely and feeds the accumulator, whose AccumPosting.tf is
-         * uint32, so it had no ceiling at all -- and the two entry points therefore
-         * disagreed about what is indexable. The same row was accepted or rejected
-         * depending on index-creation order: CREATE INDEX over a table already holding
+         * bm25_pending_append_multi rejects a document above BM25_DOC_TOKEN_LIMIT
+         * tokens. ambuild bypasses the pending list entirely and feeds the accumulator,
+         * whose AccumPosting.tf is uint32, so it had no ceiling at all -- and the two
+         * entry points therefore disagreed about what is indexable. The same row was
+         * accepted or rejected depending on index-creation order: CREATE INDEX over a table already holding
          * an oversized document succeeded, while INSERTing that byte-identical row
          * afterwards raised ERRCODE_PROGRAM_LIMIT_EXCEEDED. Durable, too -- REINDEX
          * takes this path, so an index in that state rebuilt into the same state rather
          * than surfacing the limit.
          *
-         * Capping here rather than widening tf is the deliberate choice: widening is an
-         * on-disk record-layout change (ADR 0009 treatment) for a case no corpus has --
-         * ~65k tokens is far past any natural prose document, a 2000-word article being
-         * ~2000 tokens. See ADR 0079.
+         * One ceiling on both paths is ADR 0079's decision. Its number was 65,535, the
+         * width of the pending entry's tf, on the premise that no corpus has a larger
+         * document; a legal-brief corpus does (a single brief of ~139,000 words), and
+         * since a pending entry may be written as pieces (v9) the ceiling is a bound on
+         * memory and lock hold rather than a field width. See ADR 0133.
          *
-         * Checked incrementally, before the tokens are handed to the accumulator, so an
-         * oversized document costs one field's analysis rather than the whole row's. */
-        doc_tok += (uint64) ntok;
-        if (doc_tok > PG_UINT16_MAX)
+         * Checked incrementally, before the tokens are handed to the accumulator, and
+         * since #374 inside the analysis itself: the limit passed above is what is left
+         * of the document's budget, and -1 means a token past it was refused, so an
+         * oversized document never holds more than BM25_DOC_TOKEN_LIMIT tokens here.
+         * Such a document has at least one token more than the ceiling; its exact count
+         * is no longer known. */
+        doc_tok = (ntok < 0) ? (uint64) BM25_DOC_TOKEN_LIMIT + 1 : doc_tok + (uint64) ntok;
+        if (doc_tok > BM25_DOC_TOKEN_LIMIT)
             ereport(ERROR,
                     (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                      errmsg("bm25: document has too many tokens to index"),
                      errdetail("The document has at least " UINT64_FORMAT " tokens; the "
-                               "limit is %d, because a pending term entry stores its term "
-                               "frequency in 16 bits and both ingest paths must agree on "
-                               "what is indexable.",
-                               doc_tok, PG_UINT16_MAX),
+                               "limit is %d, which INSERT applies too, so that both ingest "
+                               "paths agree on what is indexable.",
+                               doc_tok, BM25_DOC_TOKEN_LIMIT),
                      errhint("Split the value across rows, or index a summary column.")));
 
         bm25_accum_add_field_tokens(bs->accum, docid, f, toks, ntok);
@@ -936,6 +940,7 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
     uint32              field_count = IndexRelationGetNumberOfKeyAttributes(index);
     BM25Token         **toks_by_field;
     int                *ntok_by_field;
+    int                 doc_budget;     /* tokens this document may still take (#374) */
     uint32              f;
     bool                any = false;
     MemoryContext       scratch,
@@ -1040,6 +1045,7 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
 
     toks_by_field = palloc(sizeof(BM25Token *) * field_count);
     ntok_by_field = palloc0(sizeof(int) * field_count);
+    doc_budget = BM25_DOC_TOKEN_LIMIT;
     for (f = 0; f < field_count; f++)
     {
         text *t;
@@ -1050,8 +1056,16 @@ bm25_insert(Relation index, Datum *values, bool *isnull,
             continue;
         }
         t = DatumGetTextPP(values[f]);
-        ntok_by_field[f] = bm25_analyze(&cfg, VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t),
-                                        &toks_by_field[f]);
+        /* Analyze only as far as the document ceiling allows, counted across fields,
+         * and refuse here with bm25_pending_append_multi's error rather than analyze
+         * an over-ceiling value in full for it to refuse (#374). That function keeps
+         * its own check, which its callers without this budget rely on. The count is a
+         * lower bound: analysis stopped at the first token past the limit. */
+        ntok_by_field[f] = bm25_analyze_limited(&cfg, VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t),
+                                                doc_budget, &toks_by_field[f]);
+        if (ntok_by_field[f] < 0)
+            bm25_pending_doc_tokens_error(BM25_DOC_TOKEN_LIMIT + 1, true);
+        doc_budget -= ntok_by_field[f];
         any = true;
     }
     if (!any)

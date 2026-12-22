@@ -82,3 +82,10 @@ with no job depending on them and no pass/fail threshold:
   crashed-extend reuse, requeue and idempotence branches have no deterministic lever
   (CI-04(c5)). The PG19 experimental build-and-test leg may go red if the PGDG 19 package
   lacks TAP; it does not gate.
+
+## Addendum (2026-11-17)
+
+The 2026-10-05 addendum's last sentence no longer holds: the PG19 build-and-test leg is no
+longer experimental and does gate (ADR 0128, PR #360). build-and-test is a plain
+`pg: [17, 18, 19]` matrix with no `continue-on-error`. The report-only status of the bench,
+coverage and static-analysis legs is unchanged.

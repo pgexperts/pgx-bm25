@@ -105,3 +105,9 @@ decision record, so ADR 0056 went on stating the opposite. The #67 triage
 The asan job now runs as a matrix over PG 17.11 and 18.6 instead of PG 18.0 alone, for the
 reason ADR 0008's addendum of this date gives (#309 CI-06, PR #348). The PG19-beta cassert
 leg is a residual (D28).
+
+## Addendum (2026-11-17)
+
+The asan matrix gained a gating `19rc2` leg beside 17.11 and 18.6, sharing hardening's cached
+source build, and is bumped to `19.0` at GA (ADR 0128, PR #360). This retires the D28 residual
+above.

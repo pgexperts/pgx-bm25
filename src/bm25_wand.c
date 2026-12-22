@@ -1606,7 +1606,7 @@ wand_sort_item_cmp(const void *a, const void *b)
 /* The first sort of a segment's cursors (#305 XCUT-07). They arrive in query-term
  * order, which can be any permutation of docid order, and the insertion sort above
  * is quadratic on a reversed one: about nt^2/2 shifts with no interrupt check, so a
- * bag-of-words query of tens of thousands of terms (nt is uncapped there) held off
+ * bag-of-words query of tens of thousands of terms (BM25_MAX_QUERY_TOKENS) held off
  * a cancel for seconds. qsort makes it O(nt log nt). The position tiebreak makes
  * the result the stable order the insertion sort produced, so pivot selection, and
  * every bm25_wand_stats counter, is unchanged. */
@@ -1769,8 +1769,8 @@ bm25_wand_segment_scan(Relation index, const BM25SegCatEntry *segcat,
         {
             BM25WandCursor *c;
 
-            /* Per cursor open (#305 XCUT-07): nt is uncapped for a bag-of-words
-             * query, and each open sets up two readers and loads a block. */
+            /* Per cursor open (#305 XCUT-07): nt can reach BM25_MAX_QUERY_TOKENS for a
+             * bag-of-words query, and each open sets up two readers and loads a block. */
             CHECK_FOR_INTERRUPTS();
             c = bm25_wand_cursor_open(index, &seg, post_root[qi],
                                       post_off[qi], df[qi], &ctx[qi],

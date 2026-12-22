@@ -54,7 +54,7 @@ an optional leading `field:` scope and an optional leading quoted phrase with a 
 | match predicate (filter) | `title @@@ <query>` (anchor on the first indexed column). |
 | relevance score | `bm25_score_key(id)` — the `paradedb.score(id)` analogue, keyed by `key_field`; read inside an ordered scan. |
 | ranked top-N | `... WHERE title @@@ <query> ORDER BY title &@@ <query> LIMIT n` — single-key, plans to `Limit → Index Scan` (no Sort). The `@@@` is required: `ORDER BY` alone is a Seq Scan + Sort with every distance `+inf`. |
-| highlight / snippet | `bm25_snippet(field, start_tag, end_tag, max_num_chars, escape)` — NULL when the field has no query hit for the row; reads the active scored scan. `max_num_chars` counts CHARACTERS of the original text; `escape` (default `true`) HTML-escapes the field text but never the tags. |
+| highlight / snippet | `bm25_snippet(field, start_tag, end_tag, max_num_chars, escape)` — NULL when the field has no query hit for the row, and NULL without an ordered `ORDER BY col &@@ q` scan in the query (a bare `@@@` filter registers no query); searches each value's first 65,535 tokens. `max_num_chars` counts CHARACTERS of the original text; `escape` (default `true`) HTML-escapes the field text but never the tags. |
 
 ## Injection-safety (§1c)
 
@@ -74,6 +74,9 @@ inside `bm25_wildcard`), never in a term's value string.
 - All matching is over stemmed tokens (English Snowball), so `negligence`/`negligent`/
   `negligently` are one term; `judgment`/`judgement` do NOT share the `judge` stem
   (`judg`), so a wildcard `judg*` is strictly broader than the term `judge`.
+  (On an index with `tokenizer = 'cjk'`, CJK runs are instead overlapping bigrams with no
+  stemming: `bm25_term` takes one or two CJK characters, and a wildcard pattern no one- or
+  two-character term can match raises an error. See README *CJK text*.)
 - **A jsonb `@@@` filter must be answered by the bm25 index.** `col @@@ <jsonb>` can only be
   evaluated by a bm25 index scan; if the planner instead applies it as a filter / seqscan qual
   (a competing `ORDER BY` that steals another index, a cheaper index, a cost/stats flip) it now

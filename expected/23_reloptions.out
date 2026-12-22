@@ -38,7 +38,7 @@ CREATE INDEX idx_lang_case ON docs USING bm25_native (body) WITH (language = 'FR
 -- Bad values must ERROR (validate = true path).
 \set VERBOSITY terse
 CREATE INDEX idx_bad_tok ON docs USING bm25_native (body) WITH (tokenizer = 'bogus');     -- ERROR
-ERROR:  bm25: invalid tokenizer "bogus"; only "standard" is supported
+ERROR:  bm25: invalid tokenizer "bogus"; expected "standard" or "cjk"
 CREATE INDEX idx_bad_sw  ON docs USING bm25_native (body) WITH (stopwords = 'sometimes'); -- ERROR
 ERROR:  bm25: invalid stopwords "sometimes"; use "default" or "none"
 CREATE INDEX idx_bad_an  ON docs USING bm25_native (body) WITH (analyzer = 'german');     -- ERROR

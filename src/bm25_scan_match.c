@@ -52,13 +52,14 @@ phrase_stash_add(PhraseStashCtx *c, ItemPointer tid, uint32 field_id,
          * DOCUMENT count does track the accumulator (both callbacks gate on live +
          * pending-dedupe, and a must_not phrase is rejected before execution), but
          * its BYTES do not: the header block scales with nq * field_count and the
-         * position arrays below scale with term frequency, which reaches 65535. That
-         * is why the stash is charged rather than assumed covered.
+         * position arrays below scale with term frequency, which reaches
+         * BM25_DOC_TOKEN_LIMIT (1,048,575). That is why the stash is charged rather
+         * than assumed covered.
          *
-         * The 65535 bound holds on both ingest paths as of #158; before that it was
-         * true only of pending-path documents, because ambuild had no per-document
-         * token cap and AccumPosting.tf is uint32. THE CHARGE ITSELF WAS NEVER WRONG
-         * and must not be "fixed": it is levied per position actually appended (the
+         * The bound holds on both ingest paths as of #158 (ADR 0133 raised it from
+         * 65535); before #158 it was true only of pending-path documents, because
+         * ambuild had no per-document token cap and AccumPosting.tf is uint32. THE
+         * CHARGE ITSELF WAS NEVER WRONG and must not be "fixed": it is levied per position actually appended (the
          * bm25_match_charge below takes the real decoded frame length), so the
          * accounting tracked reality however large tf got. Only this sentence was
          * overstating what bounded it. */
@@ -123,7 +124,20 @@ pending_phrase_stash(PhraseStashCtx *c, BlockNumber pending_head,
     BlockNumber     blk = pending_head;
     PGAlignedBlock  copy;
     BM25PendingWalk w;
+    /* v9: the last position stashed from the immediately preceding record, when that
+     * record's LAST entry was this term. A record flagged TERM_CONT continues exactly
+     * that entry, and its positions are appended to the same (tid, slot, field) list,
+     * which the phrase matcher binary-searches as strictly ascending -- so the piece
+     * boundary is checked here as the in-piece ascent is below. Reset on every record
+     * that does not end in this term, an invalidated one included, so a stranded
+     * continuation (ADR 0069), whose predecessor was invalidated, is stashed without
+     * the check. */
+    bool            have_prev = false;
+    ItemPointerData prev_tid;
+    uint32          prev_field = 0;
+    uint32          prev_last = 0;
 
+    ItemPointerSetInvalid(&prev_tid);
     bm25_pending_walk_init(&w, c->index, epoch_bound);
     while (blk != InvalidBlockNumber)
     {
@@ -155,9 +169,30 @@ pending_phrase_stash(PhraseStashCtx *c, BlockNumber pending_head,
             BM25PendingDocHeader *dh = it.cur;
             char   *p = (char *) dh + bm25_pending_doc_entries_off(dh);
             uint32  k;
+            bool    cont_check;
 
+            /* Issue #398: the validity test comes BEFORE the continuation compare.
+             * ItemPointerEquals asserts that both of its pointers are valid, and an
+             * invalidated TERM_CONT record right after a piece of the same term (a
+             * damaged chain, the debug invalidation lever, or a VACUUM sweep that
+             * overtakes this walk between two pages, since nothing serializes the two)
+             * tripped that assertion on a cassert build. A production build compared
+             * an invalid TID, which cannot equal a valid one, and then skipped the
+             * record here anyway, so answers there do not change. Skipping it first
+             * also ends the run, so a TERM_CONT piece after it is stashed unchecked, as
+             * a stranded continuation. This walker tracks no documents: the drain drops
+             * such a document (ADR 0132), while this keeps the pieces either side of the
+             * gap, and the heap recheck or the next seal removes them. */
             if (!ItemPointerIsValid(&dh->tid))
+            {
+                have_prev = false;
                 continue;
+            }
+            /* Does this record continue the piece the previous record ended with? */
+            cont_check = have_prev &&
+                (dh->flags & BM25_PENDING_DOC_TERM_CONT) != 0 &&
+                ItemPointerEquals(&prev_tid, &dh->tid);
+            have_prev = false;
             for (k = 0; k < dh->ndocterms; k++)
             {
                 BM25PendingTermEntry *te = (BM25PendingTermEntry *) p;
@@ -204,7 +239,25 @@ pending_phrase_stash(PhraseStashCtx *c, BlockNumber pending_head,
                         prev += delta;
                         tmp[r] = prev;
                     }
+                    /* v9 piece boundary: see have_prev above. */
+                    if (k == 0 && cont_check && te->tf > 0 &&
+                        te->field_id == prev_field && tmp[0] <= prev_last)
+                        ereport(ERROR,
+                                (errcode(ERRCODE_INDEX_CORRUPTED),
+                                 errmsg("bm25: pending continuation of field %u starts at "
+                                        "position %u, not after position %u",
+                                        (uint32) te->field_id, tmp[0], prev_last),
+                                 errdetail("The record is on block %u of the pending chain.",
+                                           blk),
+                                 errhint("REINDEX the index.")));
                     phrase_stash_add(c, &dh->tid, te->field_id, tmp, te->tf);
+                    if (k + 1 == dh->ndocterms && te->tf > 0)
+                    {
+                        have_prev = true;
+                        prev_tid = dh->tid;
+                        prev_field = te->field_id;
+                        prev_last = tmp[te->tf - 1];
+                    }
                     pfree(tmp);
                 }
                 p += MAXALIGN(sizeof(BM25PendingTermEntry) + te->termlen + te->pos_bytes);

@@ -53,7 +53,7 @@ DELETE FROM docs WHERE id = 2;
 -- REMOVABLE. A tuple deleted while another backend in this database holds an older
 -- snapshot is merely "recently dead", so the callback never sees it, no tombstone
 -- is written, and the two assertions below read 5 live / 0 dead and ndocs 5 /
--- sealed_avgdl 3.6000 instead of 4 / 1 and 4 / 3.7500. That is correct VACUUM behaviour,
+-- sealed_avgdl 3.6000 instead of 4 / 0 and 4 / 3.7500. That is correct VACUUM behaviour,
 -- not a bm25 bug -- but it made this suite fail roughly one run in six.
 --
 -- Reproduced deterministically by holding `BEGIN ISOLATION LEVEL REPEATABLE READ;
@@ -105,7 +105,9 @@ SELECT id FROM docs WHERE body @@@ 'apple' ORDER BY body &@@ 'apple';
 RESET enable_seqscan;
 
 -- Task-16 coverage: tombstone introspection after delete + VACUUM.
--- 4 live, 1 dead (doc 2 tombstoned in the segment).
+-- 4 live, 0 dead: VACUUM tombstoned doc 2 and then, the lone segment being 20%
+-- tombstoned, rewrote it without doc 2 (#399; it used to keep the dead doc until a second
+-- segment existed). A dead row in this view is covered by sql/111.
 SELECT
   count(*) FILTER (WHERE live)       AS live,
   count(*) FILTER (WHERE NOT live)   AS dead

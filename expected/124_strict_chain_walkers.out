@@ -433,14 +433,20 @@ CREATE TABLE lm (id int PRIMARY KEY, body text) WITH (autovacuum_enabled = off);
 INSERT INTO lm SELECT g, CASE WHEN g > 2900 THEN 'zebra' ELSE 'filler' END
   FROM generate_series(1, 3000) g;
 CREATE INDEX lm_bm ON lm USING bm25_native (body);
+-- A document's local docid is its row's rank by ctid (sql/61 explains why not id - 1).
+CREATE TEMP TABLE lm_docid AS
+  SELECT id, row_number() OVER (ORDER BY ctid) - 1 AS docid FROM lm;
 DELETE FROM lm WHERE id > 2900 OR id <= 400;
-SELECT pg_temp.wait_for_xmin_horizon();
- wait_for_xmin_horizon 
------------------------
- 
+-- Tombstoned through bm25_debug_livedocs_clear (bulkdelete's write, without VACUUM), not
+-- by VACUUM: VACUUM would now rewrite this lone segment as soon as it tombstoned it
+-- (#399), before the cut below could be stamped on it.
+SELECT count(bm25_debug_livedocs_clear('lm_bm', 0, docid)) AS tombstoned
+  FROM lm_docid WHERE id > 2900 OR id <= 400;
+ tombstoned 
+------------
+        500
 (1 row)
 
-VACUUM lm;
 INSERT INTO lm SELECT g, 'unrelated' FROM generate_series(100001, 100100) g;
 SELECT bm25_debug_stamp_chain_lower('lm_bm', 'live', 0, 0, 300) > 0 AS stamped;
  stamped 

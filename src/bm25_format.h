@@ -29,19 +29,37 @@
  *    such a record raises its floor (BM25_MIN_READ_PENDING_FIELDLENS, stamped
  *    lazily), and the flag makes each record self-describing, so a pending list may
  *    legitimately hold a mix of v7 and v8 records and every reader gets both right.
+ *  - v9: not a hard break either -- one (field, term) entry too large for a page is
+ *    written as several same-term PIECES, each an ordinary term entry, in consecutive
+ *    same-tid records; a record that opens with a piece continuing the previous
+ *    record's last entry is flagged BM25_PENDING_DOC_TERM_CONT. Only a document that
+ *    actually contains a split entry raises the floor (BM25_MIN_READ_PENDING_TERM_SPAN,
+ *    stamped lazily); every other record is byte-identical to v8. Every record after
+ *    which the same document has another record also carries BM25_PENDING_DOC_MORE, so
+ *    a document cut short by an interrupted append is recognised and dropped rather than
+ *    sealed and counted (ADR 0132); a single-record document never carries it. The bit
+ *    raises no floor: an older reader ignores it.
+ *  - v10: not a hard break either, and no byte layout changes -- the per-document token
+ *    ceiling rises from 65,535 to BM25_DOC_TOKEN_LIMIT (bm25.h), so a pending record may
+ *    carry positions past 65,535, which a v9 drain refuses as corrupt. Only a document
+ *    over 65,535 tokens raises the floor (BM25_MIN_READ_PENDING_WIDE_DOC, stamped
+ *    lazily); segments have stored uint32 tf and positions all along (ADR 0133).
  *
  * CAVEAT on "v8 reads v5", which is true of SEGMENTS but not of every pending
  * record. v7 INSERTED `flags` at the offset a v5/v6 record used for
  * key_type/key_pad0/key_size, so a pre-v7 KEYED pending record presents that key
  * metadata as flag bits: key_type 1 already read as BM25_PENDING_DOC_CONT under v7,
  * and key_type 2 now reads as BM25_PENDING_DOC_FIELDLENS, which makes
- * bm25_pending_iter_next raise ERRCODE_INDEX_CORRUPTED on the missing array. The
+ * bm25_pending_iter_next raise ERRCODE_INDEX_CORRUPTED on the missing array; since v9
+ * key_type 4 reads as BM25_PENDING_DOC_TERM_CONT without BM25_PENDING_DOC_CONT, which
+ * the same boundary refuses. The
  * exposure is nil in practice -- no pre-v7 binary was ever released, and a pending
  * list is drained by the next seal rather than carried across an upgrade -- and
  * failing loudly beats v7's silent mis-grouping. Recorded because the floor's
  * one-line summary reads as a stronger promise than the pending path can keep.
  * See docs/adr/0009 (the floor gate and v6 baseline), 0038 (v7 continuation
- * records) and 0086 (v8 per-field doclen) for the reasoning behind each step.
+ * records), 0086 (v8 per-field doclen), 0131 (v9 term pieces) and 0133 (v10 token
+ * ceiling) for the reasoning behind each step.
  * bm25_meta_validate is what enforces the gate; it was factored out of
  * bm25_meta_read so that bm25_scan_snapshot -- which reads the metapage directly
  * as the query path's one metapage touch -- applies the identical check.
@@ -69,8 +87,8 @@
 #include "access/transam.h"    /* FullTransactionId for BM25PageOpaque.retire_xid */
 
 /* ---- constants ---- */
-#define BM25_FORMAT_VERSION     8   /* v8: a pending document record stores its per-field doclen explicitly */
-#define BM25_OLDEST_READABLE    5   /* oldest format this build still has a reader for; v8 reads v5 */
+#define BM25_FORMAT_VERSION     10  /* v10: a pending document may hold up to BM25_DOC_TOKEN_LIMIT tokens */
+#define BM25_OLDEST_READABLE    5   /* oldest format this build still has a reader for */
 
 /* The floor a pending CONTINUATION record demands of a reader (v7). Stamped LAZILY --
  * only into the metapage record that lands the first multi-part document, via
@@ -91,6 +109,24 @@
  * phase drives aminsert for the rows the build missed, so a CIC over a table taking
  * concurrent DML raises the floor. The same was already true of the span floor above.) */
 #define BM25_MIN_READ_PENDING_FIELDLENS  8
+
+/* The floor a document holding a SPLIT term entry demands of a reader (v9). A v8 reader
+ * decodes each piece cleanly -- a piece is an ordinary term entry -- and that is the
+ * hazard: it would ASSIGN rather than add the piece tfs when scoring, so the document
+ * scores on its last piece's tf alone, and its drain would not check that the pieces
+ * join. Raised in the Generic WAL record of EVERY record of such a document, starting
+ * with part 0, so the floor is durable before any piece is visible, on a standby too.
+ * Same lazy, monotonic Max() discipline as the two floors above. See docs/adr/0131. */
+#define BM25_MIN_READ_PENDING_TERM_SPAN  9
+
+/* The floor a document over 65,535 tokens demands of a reader (v10). The record bytes are
+ * unchanged, but such a document's positions may pass 65,535, and a v9 drain bounds a
+ * pending position at 65,535 and raises INDEX_CORRUPTED on a legitimate one. Raised in
+ * the Generic WAL record of every record of such a document, part 0 first, with the same
+ * lazy, monotonic Max() discipline as the floors above. CREATE INDEX raises nothing: it
+ * writes no pending records, and segments have stored uint32 tf and positions since
+ * before #158. See docs/adr/0133. */
+#define BM25_MIN_READ_PENDING_WIDE_DOC  10
 #define BM25_METAPAGE_BLKNO     0
 #define BM25_MAGIC              0x424D3235      /* "BM25" */
 #define BM25_POSTINGS_PER_BLOCK 128             /* docs per posting block */
@@ -118,8 +154,23 @@
  * value cannot overflow the accumulator; far larger than any sensible window. */
 #define BM25_MAX_PHRASE_SLOP    100000
 
-/* Tokenizer-type tags (BM25FieldConfig.tokenizer_type / fingerprint input). */
-#define BM25_TOKENIZER_STANDARD 0              /* the only M3 tokenizer */
+/* Tokenizer-type tags (BM25FieldConfig.tokenizer_type / fingerprint component 4).
+ * BM25_TOKENIZER_CJK fills a field that was always written as 0 and is read by no
+ * code path, so it needs no format-version move (ADR 0009): an older binary resolves
+ * 'standard' for such an index, computes a different fingerprint and is refused by
+ * the existing gate. */
+#define BM25_TOKENIZER_STANDARD 0              /* the default */
+#define BM25_TOKENIZER_CJK      1              /* CJK runs as bigrams (bm25_cjk.c); UTF8 only */
+
+/* Output revision of the 'cjk' tokenizer's character layer (bm25_cjk.c: fold,
+ * classification, run segmentation) and of its bigram assembly in bm25_analyze. It is
+ * hashed first into fingerprint component 8, which exists only for a non-standard
+ * tokenizer, so a bump forces a REINDEX of 'cjk' indexes and of nothing else; a
+ * 'standard' index never sees it. Bump it with any change to what 'cjk' emits for the
+ * same text, and re-pin the probe literal in bm25_cjk.c's selftest with it. Moving a
+ * SEPARATOR range also changes what 'standard' emits in a UTF-8 database (#375), so that
+ * change bumps BM25_ANALYZER_REVISION too. */
+#define BM25_CJK_REVISION       3
 
 /* Stopword-set tags (feeds stopword_set_hash in the fingerprint). */
 #define BM25_STOPWORDS_NONE     0
@@ -871,8 +922,9 @@ extern void bm25_segheader_read_lenfields(Page pg, const BM25SegmentHeader *hdr,
  * pending_global_stats, pending_stats_by_field, bm25_pending_score_term, and -- since #195,
  * for the stranded-continuation state rather than for spanning itself -- pending_df and
  * pending_df_by_field. Walkers whose output is a TID (the @@@ collector, the AND mask,
- * the phrase stash) need nothing: they walk entries, each entry appears exactly once
- * wherever it lands.
+ * the phrase stash) need nothing for spanning itself: they walk entries, and each entry
+ * appears once wherever it lands. (Since v9 a (field, term) may be several PIECES; see
+ * the v9 paragraph below for what that asks of them.)
  *
  * A reader that does not know about CONT would treat each part as its own document
  * and register one docid per part, over-counting the doc's length and per-field
@@ -913,10 +965,61 @@ extern void bm25_segheader_read_lenfields(Page pg, const BM25SegmentHeader *hdr,
  * writer always emits the v8 shape and raises min_read_version to
  * BM25_MIN_READ_PENDING_FIELDLENS in the same record; the readers dispatch per record.
  * Records without the flag keep the sum-of-tf reconstruction, which is still exact for
- * them (they were written under an analyzer that emitted one token per run). */
+ * them (they were written under an analyzer that emitted one token per run).
+ *
+ * v9 -- A (FIELD, TERM) ENTRY MAY BE SPLIT INTO PIECES. One entry used to have to fit a
+ * page with a doc header, which refused at INSERT a row CREATE INDEX accepted (one term
+ * repeated past ~8,000 times in a field). An entry that does not fit is now written as
+ * k >= 2 PIECES, and each piece is an ordinary BM25PendingTermEntry: the full term bytes,
+ * its own field_id, tf = the positions it holds, and a blob whose FIRST value is that
+ * piece's absolute position, so every piece decodes alone. The placement is a rule the
+ * writer enforces, not a consequence of sizes:
+ *  - the first piece starts a new record;
+ *  - every piece but the last is the ONLY entry of its record, and maximal (no further
+ *    position fits);
+ *  - the last piece is the FIRST entry of its record, and ordinary entries may follow.
+ * So a continuation piece is always the first entry of a BM25_PENDING_DOC_CONT record,
+ * the piece it continues is the last entry of the preceding record of the same document,
+ * and that record carries BM25_PENDING_DOC_TERM_CONT (always with DOC_CONT). Within a
+ * document a piece's positions are strictly greater than its predecessor's, and the
+ * document's tf for the (field, term) is the sum of its pieces' tf. Readers that ADD tf
+ * (the scorer) or APPEND positions (the drain, the phrase stash) handle pieces as they
+ * are; readers that dedup per document (df) or emit TIDs were already right.
+ *
+ * Two consecutive parts of one document still never share a page (the drain's and
+ * ADR 0069's reachability argument): a maximal piece cannot fit beside anything, and
+ * the record after one opens with the next piece, which is larger than the room the
+ * maximal piece left. The append asserts it. A document with no oversized entry does not
+ * raise the floor; if it is one record it writes exactly the v8 bytes, and if it is
+ * several it differs from v8 only in the BM25_PENDING_DOC_MORE bit on every record but
+ * its last.
+ *
+ * v9 -- THE END OF A DOCUMENT IS MARKED. The append writes a document's records one Generic
+ * WAL record at a time, and each survives an abort, so a document whose append stopped
+ * between two records (a crash, or an ERROR such as a failed page allocation, under a
+ * savepoint or not) leaves its first records on the chain and never writes the rest. Under
+ * v7 such a FRAGMENT was harmless: every reader derived the lengths from the records
+ * present, so the fragment was a short, self-consistent dead document. Since v8 every record
+ * carries the WHOLE document's stored lengths, so the pending side charged the full length
+ * while the seal derived a shorter one from the tokens that reached disk: the avgdl moved at
+ * the seal, and an assert build trapped in the drain. Nothing in the bytes said whether a
+ * document was complete, and comparing stored with derived lengths cannot tell (entries are
+ * written in first-seen order, so a field can be complete in a fragment). So every record
+ * after which the append writes another record of the same document carries
+ * BM25_PENDING_DOC_MORE, and a document whose latest record carries it but whose next chain
+ * record is not its next part (another tid, not a continuation, an invalidated tid, or the
+ * end of the chain) is ABANDONED: the drain does not seal it and the statistics walkers do
+ * not count it (bm25_pending_doc_track_next is the one place that rule lives). A pre-marker
+ * document never carries the bit and is read exactly as before, which means a fragment
+ * written by a pre-marker binary still cannot be recognised. The append still does not try
+ * to prevent a fragment: it cannot write WAL on an abort path and cannot reserve its pages
+ * before the metapage lock (PEND-19). */
 /* BM25PendingDocHeader.flags bits. */
 #define BM25_PENDING_DOC_CONT   0x0001u  /* v7: continues the preceding same-tid record */
 #define BM25_PENDING_DOC_FIELDLENS 0x0002u  /* v8: nfieldlens uint32 doclens follow the header */
+#define BM25_PENDING_DOC_TERM_CONT 0x0004u  /* v9: first entry continues the previous record's
+                                             * last entry; always set with DOC_CONT */
+#define BM25_PENDING_DOC_MORE   0x0008u  /* v9: another record of this document follows */
 
 typedef struct BM25PendingDocHeader
 {
@@ -1014,7 +1117,9 @@ bm25_pending_doc_fieldlens(const BM25PendingDocHeader *dh)
 typedef struct BM25PendingTermEntry
 {
     uint16          termlen;
-    uint16          tf;
+    uint16          tf;         /* positions in THIS entry; since v9 a split (field, term)
+                                 * has one entry per piece and its tf is their sum. Fits
+                                 * 16 bits because a piece fits a page. */
     uint16          field_id;   /* M5: which indexed column this term came from.
                                  * The pending list is transient (drained + page-
                                  * recycled at every seal), so this layout change is
@@ -1022,7 +1127,9 @@ typedef struct BM25PendingTermEntry
                                  * so the append path memsets the entry before fill. */
     uint16          pos_bytes;  /* M4: byte length of the delta-varbyte position blob
                                  * that follows the term bytes. The blob holds `tf`
-                                 * ascending positions (first delta = pos[0]); the
+                                 * ascending positions (first delta = pos[0], absolute
+                                 * in every piece, v9); bounded by the page, so a
+                                 * piece's length always fits 16 bits; the
                                  * drain decodes it into the TRUE per-occurrence
                                  * positions instead of dict-order ordinals. */
     /* char term[termlen] follows, then uint8 posblob[pos_bytes], then MAXALIGN

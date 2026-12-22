@@ -12,7 +12,7 @@ CREATE INDEX docs_bm25 ON docs USING bm25_native (body);
 SELECT format_version FROM bm25_stats('docs_bm25');
  format_version 
 ----------------
-              8
+             10
 (1 row)
 
 -- force the on-disk version back to 3, then any metapage read must reject it.

@@ -10,7 +10,7 @@ SELECT format_version, ndocs, nsegs, pending_ndocs, k1, b, field_count
   FROM bm25_stats('docs_bm25');
  format_version | ndocs | nsegs | pending_ndocs | k1  |  b   | field_count 
 ----------------+-------+-------+---------------+-----+------+-------------
-              8 |     0 |     0 |             0 | 1.2 | 0.75 |           1
+             10 |     0 |     0 |             0 | 1.2 | 0.75 |           1
 (1 row)
 
 -- The fingerprint folds the database encoding (component 6), so its literal value is

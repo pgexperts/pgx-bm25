@@ -116,3 +116,7 @@ addendum.
 - The probe sees only what its word list touches. A behaviour change confined to other
   words stays invisible, as does a 32-bit hash collision.
 - Nothing pins the 17 to 18 probe words in a test.
+
+## Addendum (2026-12-17)
+
+A component can be appended without moving existing fingerprints when it is conditional on a non-default option. ADR 0129 adds component 8, `LE32(bm25_cjk_probe(BM25_CJK_REVISION))`, only when the tokenizer is not `standard`; a `standard` index is fingerprinted by the same seven steps as before (`t/038_standard_fingerprint_pin.pl` pins the literals), so no REINDEX and no `BM25_ANALYZER_REVISION` bump. The rule stated at component 6 in `bm25_analyzer_fingerprint` ("adding a component changes every fingerprint") is narrowed to an UNCONDITIONAL component; the comment in `src/bm25_analyzer.c` now says so. Component 8 is also a function of the binary alone (no dictionary, no collation), so it is computed once per backend and cached without invalidation, unlike component 7.

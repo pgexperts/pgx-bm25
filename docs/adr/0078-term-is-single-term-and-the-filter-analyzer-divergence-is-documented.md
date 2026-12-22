@@ -89,3 +89,7 @@ fixed for the reason this record gives, since the operator receives two bare tex
 cannot discover the index, so it is documented and not fixed, and the field-scoped case that
 used to be silent now raises (ADR 0004's addendum of this date). `sql/130_offindex_field_scope`
 pins the filter shapes with plan guards.
+
+## Addendum (2026-12-17)
+
+A second off-index divergence of the same kind (ADR 0129, R30). When the planner applies `@@@` as a filter over a `tokenizer = 'cjk'` column, `bm25_match(text,text)` compares CJK text as whole runs under the standard tokenizer, because it sees two bare text values and cannot find the index. The filter result can then be a subset of the index path's, silently: `body @@@ '検索'` returns the rows containing the bigram on the index path and none through a filter. Refusing CJK input instead would break standard-tokenizer indexes over CJK text, where the function's answer is right. It is documented and pinned by `sql/153_cjk_match`, as the english-analyzer divergence is.

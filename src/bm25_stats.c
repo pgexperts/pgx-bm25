@@ -112,16 +112,16 @@
  * One running byte total, charged by whoever allocates, has neither problem -- and
  * it extends to the structures that are not per-document at all, which is how the
  * phrase stash's position lists (unbounded per document: up to tf positions, and tf
- * reaches 65535 on anything INGESTED since #158, which gave the builder the same
- * per-document token ceiling the pending list already had) come to be covered by the
- * same number.
+ * reaches BM25_DOC_TOKEN_LIMIT, 1,048,575, on anything INGESTED since #158, which gave
+ * the builder the same per-document token ceiling the pending list already had; ADR 0133
+ * raised it from 65535) come to be covered by the same number.
  *
  * "Ingested since" is the honest qualifier: #158 added no format bump and no read-side
- * tf validation, so a segment sealed by an older binary can still carry tf > 65535 and
+ * tf validation, so a segment sealed by an older binary can still carry tf past the ceiling and
  * the scan will read it. That is fine -- phrase_stash_add (bm25_scan_match.c) levies its
  * charge per position ACTUALLY APPENDED, from the real decoded frame length, so it
- * tracks reality whatever tf is. The 65535 figure explains where the budget's scale
- * comes from; it is not a bound the scan relies on.
+ * tracks reality whatever tf is. The ceiling explains where the budget's scale comes
+ * from; it is not a bound the scan relies on.
  *
  * Every charge is a deliberate OVER-estimate; the alternative, charging exactly,
  * would let the true peak exceed the budget, which is the single outcome this
@@ -323,7 +323,8 @@ field_df_cb(uint32 local_docid, uint32 tf, uint32 field_id, void *state)
  * corrected downstream for free, because the fragment's own TID belongs to a heap tuple
  * VACUUM was removing and the heap recheck drops it. df has no TID to be filtered on:
  * it feeds idf, a corpus statistic. The error is also one-directional, because
- * pending_global_stats skips CONT records outright, so N does not move with df.
+ * pending_global_stats counts a document only at the record that closes it, which a
+ * stranded continuation never is, so N does not move with df.
  * (bm25_dict_expand_wildcard was the one other walker with no TID in its output that
  * still processed a stranded fragment -- pending_global_stats and
  * pending_stats_by_field emit no TID either, but both are CONT-correct, so a fragment
@@ -334,12 +335,20 @@ field_df_cb(uint32 local_docid, uint32 tf, uint32 field_id, void *state)
  * guard, so the class is now uniform. Keep it that way: a new pending walker either
  * emits a TID that the heap recheck filters, or carries this guard.)
  *
- * The per-document `counted` dedup is unreachable TODAY -- the sole caller
- * (bm25_term_idf) uses this walker only when field_count == 1, where dedup is by
- * (field, term) and so a term has exactly one entry in the whole document. It is kept
- * because the "a document counts once toward df" contract belongs to this walker rather
- * than to its caller's field count: with more than one field a term in two columns is
- * two entries, which can straddle a part boundary. */
+ * The per-document `counted` dedup is REACHED since v9, by the sole caller
+ * (bm25_term_idf) even at field_count == 1: a (field, term) entry too large for a page
+ * is written as several pieces, so one term can have several entries in one document,
+ * in different records. Before v9 that took two fields (a term in two columns is two
+ * entries, which can straddle a part boundary), and this caller never had two; the
+ * dedup was kept for the contract, and now it is what keeps df right.
+ *
+ * Only a CLOSED document is credited (ADR 0132). A document whose append stopped between
+ * two records is never sealed, so a df credit from it would move idf at the seal. The
+ * credit is therefore HELD while the document is open -- its records are consecutive, so
+ * the hold lasts until its last record -- and applied when it closes or dropped when it
+ * is abandoned. bm25_pending_doc_track_next decides both, and the stranded-continuation
+ * guard above is the SKIP it returns for a continuation that is not the current
+ * document's. */
 static uint64
 pending_df(Relation index, BlockNumber pending_head, uint32 epoch_bound,
            const char *term, int termlen)
@@ -347,14 +356,11 @@ pending_df(Relation index, BlockNumber pending_head, uint32 epoch_bound,
     BlockNumber blk = pending_head;
     BM25PendingWalk walk;
     uint64      df = 0;
-    /* The tid of the document being walked, so a continuation belonging to SOMEONE
-     * ELSE (or to nobody) is dropped rather than counted as its own document. */
-    ItemPointerData acc_tid;
-    bool        acc_active = false;
-    bool        counted = false;    /* term already credited to the current document */
+    BM25PendingDocTrack track;      /* which records make up a document (ADR 0132) */
+    bool        counted = false;    /* term found in the current document */
+    bool        held = false;       /* ... and its credit waits for the document to close */
 
-    ItemPointerSetInvalid(&acc_tid);
-
+    bm25_pending_doc_track_init(&track);
     bm25_pending_walk_init(&walk, index, epoch_bound);
     while (blk != InvalidBlockNumber)
     {
@@ -373,33 +379,40 @@ pending_df(Relation index, BlockNumber pending_head, uint32 epoch_bound,
             BM25PendingDocHeader *dh = it.cur;
             char   *p = (char *) dh + bm25_pending_doc_entries_off(dh);
             uint32  k;
+            bool    abandoned;
+            bool    closes;
+            BM25PendingDocStep step;
 
-            if (!ItemPointerIsValid(&dh->tid))
-                continue;
-
-            if ((dh->flags & BM25_PENDING_DOC_CONT) == 0)
-            {
-                acc_active = true;
-                acc_tid = dh->tid;
+            step = bm25_pending_doc_track_next(&track, dh, &abandoned, &closes);
+            if (abandoned)
+                held = false;   /* never sealed, so never credited */
+            if (step == BM25_PENDING_STEP_SKIP)
+                continue;       /* invalidated, abandoned, or stranded (ADR 0069) */
+            if (step == BM25_PENDING_STEP_HEAD)
                 counted = false;
-            }
-            else if (!acc_active || !ItemPointerEquals(&acc_tid, &dh->tid))
-                continue;       /* stranded continuation (ADR 0069) -- see the header */
 
-            if (counted)
-                continue;       /* already counted this DOCUMENT, on an earlier part */
-
-            for (k = 0; k < dh->ndocterms; k++)
-            {
-                BM25PendingTermEntry *te = (BM25PendingTermEntry *) p;
-                if (te->termlen == termlen &&
-                    memcmp(p + sizeof(BM25PendingTermEntry), term, termlen) == 0)
+            /* Per-doc dedup: a document counts once toward df, so a term already found on
+             * an earlier part is not looked for again. */
+            if (!counted)
+                for (k = 0; k < dh->ndocterms; k++)
                 {
-                    df++;
-                    counted = true;
-                    break;      /* per-doc dedup: a doc counts once toward df */
+                    BM25PendingTermEntry *te = (BM25PendingTermEntry *) p;
+                    if (te->termlen == termlen &&
+                        memcmp(p + sizeof(BM25PendingTermEntry), term, termlen) == 0)
+                    {
+                        counted = true;
+                        held = true;
+                        break;
+                    }
+                    p += MAXALIGN(sizeof(BM25PendingTermEntry) + te->termlen + te->pos_bytes);
                 }
-                p += MAXALIGN(sizeof(BM25PendingTermEntry) + te->termlen + te->pos_bytes);
+
+            /* A closed document's credit is applied at once; a single-record or pre-marker
+             * document is closed by its head, so the hold costs it nothing. */
+            if (held && !bm25_pending_doc_track_is_open(&track))
+            {
+                df++;
+                held = false;
             }
         }
         bm25_pending_iter_end(&it);
@@ -407,6 +420,9 @@ pending_df(Relation index, BlockNumber pending_head, uint32 epoch_bound,
         UnlockReleaseBuffer(buf);
         blk = next;
     }
+    /* A document still open at the end of the chain is abandoned, and its held credit,
+     * never applied, is simply not counted. */
+    (void) bm25_pending_doc_track_end(&track);
     return df;
 }
 
@@ -421,9 +437,13 @@ pending_df(Relation index, BlockNumber pending_head, uint32 epoch_bound,
  * not be counted as a document of its own, and skipping continuations wholesale is NOT
  * the equivalent simplification -- a document's entries are partitioned across its
  * parts, so that would stop counting any entry living past part 0. seen[] moves with the
- * DOCUMENT rather than with the record for the same reason pending_df's `counted` does;
- * a (field, term) pair is unique within a document, so today the two are the same
- * number, and the per-document form is the one this walker's contract claims. */
+ * DOCUMENT rather than with the record for the same reason pending_df's `counted` does,
+ * and since v9 the per-document form is needed rather than merely claimed: a (field,
+ * term) entry too large for a page is several pieces, possibly in several records, and
+ * a per-record seen[] would count such a document once per record.
+ *
+ * And the credit is held while the document is open and dropped if it is abandoned, as
+ * pending_df's is (ADR 0132), here per field. */
 static void
 pending_df_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bound,
                     const char *term, int termlen,
@@ -436,12 +456,13 @@ pending_df_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bound
      * stranded continuation from depending on the guard below to avoid reading
      * uninitialized stack (SCAN-08's lesson, applied before it can bite). */
     bool        seen[BM25_MAX_FIELDS] = {false};  /* per-DOCUMENT: field already counted */
-    /* The tid of the document being walked; see pending_df. */
-    ItemPointerData acc_tid;
-    bool        acc_active = false;
+    /* Per field: a credit waiting for the current document to close (ADR 0132). any_held
+     * says whether any is set, so a closed document skips the field loop. */
+    bool        held[BM25_MAX_FIELDS] = {false};
+    bool        any_held = false;
+    BM25PendingDocTrack track;      /* which records make up a document; see pending_df */
 
-    ItemPointerSetInvalid(&acc_tid);
-
+    bm25_pending_doc_track_init(&track);
     bm25_pending_walk_init(&walk, index, epoch_bound);
     while (blk != InvalidBlockNumber)
     {
@@ -461,19 +482,22 @@ pending_df_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bound
             char   *p = (char *) dh + bm25_pending_doc_entries_off(dh);
             uint32  k;
             uint32  f;
+            bool    abandoned;
+            bool    closes;
+            BM25PendingDocStep step;
 
-            if (!ItemPointerIsValid(&dh->tid))
-                continue;
-
-            if ((dh->flags & BM25_PENDING_DOC_CONT) == 0)
+            step = bm25_pending_doc_track_next(&track, dh, &abandoned, &closes);
+            if (abandoned && any_held)
             {
-                acc_active = true;
-                acc_tid = dh->tid;
+                for (f = 0; f < field_count; f++)
+                    held[f] = false;    /* never sealed, so never credited */
+                any_held = false;
+            }
+            if (step == BM25_PENDING_STEP_SKIP)
+                continue;       /* invalidated, abandoned, or stranded -- see pending_df */
+            if (step == BM25_PENDING_STEP_HEAD)
                 for (f = 0; f < field_count; f++)
                     seen[f] = false;
-            }
-            else if (!acc_active || !ItemPointerEquals(&acc_tid, &dh->tid))
-                continue;       /* stranded continuation (ADR 0069) -- see pending_df */
 
             for (k = 0; k < dh->ndocterms; k++)
             {
@@ -482,10 +506,22 @@ pending_df_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bound
                     te->termlen == termlen &&
                     memcmp(p + sizeof(BM25PendingTermEntry), term, termlen) == 0)
                 {
-                    df_by_field[te->field_id]++;
                     seen[te->field_id] = true;
+                    held[te->field_id] = true;
+                    any_held = true;
                 }
                 p += MAXALIGN(sizeof(BM25PendingTermEntry) + te->termlen + te->pos_bytes);
+            }
+
+            if (any_held && !bm25_pending_doc_track_is_open(&track))
+            {
+                for (f = 0; f < field_count; f++)
+                    if (held[f])
+                    {
+                        df_by_field[f]++;
+                        held[f] = false;
+                    }
+                any_held = false;
             }
         }
         bm25_pending_iter_end(&it);
@@ -493,6 +529,8 @@ pending_df_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bound
         UnlockReleaseBuffer(buf);
         blk = next;
     }
+    /* An open document at the end of the chain is abandoned; its held credits lapse. */
+    (void) bm25_pending_doc_track_end(&track);
 }
 
 /*
@@ -772,9 +810,10 @@ bm25_pending_score_term(Relation index, BlockNumber pending_head,
              * which makes the span question moot for that half; the match_tf half
              * still has to accumulate across parts.
              *
-             * So accumulate, and score when the document ends. Buffering the matches is
-             * bounded by design: de-dup is per (field, term), so one term has at most one
-             * entry per field in a document, hence at most BM25_MAX_FIELDS matches. */
+             * So accumulate, and score when the document ends. The buffer is one tf per
+             * field, BM25_MAX_FIELDS slots, however many entries feed it: de-dup is per
+             * (field, term), and since v9 the one (field, term) that does not fit a page
+             * arrives as several pieces, each adding its tf to the same slot. */
             if ((dh->flags & BM25_PENDING_DOC_CONT) == 0)
             {
                 const uint32 *fl;
@@ -823,9 +862,13 @@ bm25_pending_score_term(Relation index, BlockNumber pending_head,
                      * arm must stay gated. */
                     if (!len_stored)
                         doclen_by_field[fid] += te->tf;
+                    /* Added, not assigned: since v9 a (field, term) may be several
+                     * pieces, possibly in different records of this document, and its
+                     * tf is their sum. Assigning scored the document on its last
+                     * piece alone. uint32, so a document's whole tf fits. */
                     if (idf_f[fid] != 0.0 && te->termlen == termlen &&
                         memcmp(p + sizeof(BM25PendingTermEntry), term, termlen) == 0)
-                        match_tf[fid] = te->tf;
+                        match_tf[fid] += te->tf;
                 }
                 p += MAXALIGN(sizeof(BM25PendingTermEntry) + te->termlen + te->pos_bytes);
             }

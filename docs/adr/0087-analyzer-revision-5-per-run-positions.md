@@ -204,3 +204,7 @@ false` is not a safe deferral for a single-byte database, where tokenization cha
 other databases the REINDEX only restamps unless the index crossed a `pg_upgrade` whose
 stemmer changed. A thesaurus used as `<lang>_stem` is refused at ingest (recorded above) and
 now also at `CREATE INDEX`, even on an empty table, because the fingerprint's probe lexizes it.
+
+## Addendum (2026-12-17)
+
+Under `tokenizer = 'cjk'` (ADR 0129) a CJK source run yields one position per bigram, so "one position per source run" reads "one position per bigram" there; a run of `n` characters contributes `n - 1` positions (one for `n = 1`). WORD runs keep the rule as written. The no-gap rule and `doclen = max(position) + 1` are unchanged, which is why the phrase matcher needed no change: consecutive CJK tokens are consecutive single-token slots. The cost is that consecutive positions across a separator do not prove adjacency (`"東京都"` matches `東京、京都`).

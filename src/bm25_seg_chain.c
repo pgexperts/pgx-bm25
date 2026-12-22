@@ -230,8 +230,9 @@ bm25_seg_walk_read(BM25SegWalk *w, BlockNumber blk, Size *pagebytes)
  *
  * PER PAGE, NOT PER FRAME. Copying just the current frame would be the smaller
  * copy, but there is no sound bound on a frame: it is varbyte(tf) followed by tf
- * deltas, and while the INSERT path caps tf at 65535 ambuild does not (#158), so a
- * frame can reach hundreds of megabytes. BLCKSZ is the only bound that holds for
+ * deltas, and while both ingest paths now cap tf at BM25_DOC_TOKEN_LIMIT (#158, ADR
+ * 0133), a segment sealed by an older binary may carry any tf, so a frame can reach
+ * hundreds of megabytes. BLCKSZ is the only bound that holds for
  * any input. The copy is charged to CurrentMemoryContext, matching the posbuf
  * allocation in the same scan, and freed in pos_cursor_close.
  *

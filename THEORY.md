@@ -135,6 +135,40 @@ drained pages to the FSM and never touches `pending_head`. Re-seal is explicitly
 segment absent) or entirely after (segment live, head advanced) — never in
 between.
 
+A pending record is page-local by design: every walker decodes entries from one page copy,
+with no cursor that crosses a page. Format v7 kept that while letting a *document* span
+pages, as consecutive same-TID records. v9 does the same for a single `(field, term)` entry
+whose positions do not fit a page (a word repeated thousands of times in one field, often
+HTML entity debris): it is cut into pieces, each an ordinary entry with the term repeated
+and its positions restarting from an absolute value, so every piece still decodes alone.
+The alternative, a physical entry running across pages, would have broken that page-local
+property for every reader to serve a rare shape. The cost is one line of reader semantics
+that used to be implicit: a document's `tf` for a term is the SUM over its pieces, not the
+one entry's value, and an older reader that assumed one entry would score such a document
+on its last piece alone. That is why the change raises the format floor, lazily, only for
+indexes that have written one (`docs/adr/0131`).
+
+With pieces, the 16-bit `tf` on disk stopped limiting a document, and v10 raised the
+per-document ceiling from 65,535 tokens to 1,048,575 on both ingest paths. The number is
+now chosen for what it bounds, the memory one `INSERT` allocates and how long its append
+holds the pending list's lock, rather than read off a field width; segments always stored
+`uint32` counts. A pending document past 65,535 tokens raises the floor to 10, because an
+older reader treated a pending position past that as corruption. Query text keeps the old
+number as a limit of its own: a query is not a document (`docs/adr/0133`). Nor is a
+snippet: `bm25_snippet` analyzes its field again for every row it is called on, so it keeps
+65,535 tokens per value as a per-call cost bound rather than following the ceiling
+(`docs/adr/0134`).
+
+The records of one document are written one WAL record at a time, so an ERROR or a crash
+between two of them leaves the first ones on the chain, and nothing can reserve the pages
+early or clean up from an abort. Since v8 every record carries the whole document's lengths,
+so such a fragment is not harmless: it would count lengths for tokens that are not there.
+Every record but a document's last therefore says that more follows, and a document whose
+next record is not its next part is abandoned: the seal drops it and the statistics never
+count it. The rule lives in one classifier that the drain and the statistics walkers share,
+so they cannot disagree about which documents exist. The walkers that only emit TIDs are
+left alone, because the heap recheck already removes a dead row (`docs/adr/0132`).
+
 ### 3a. The memory budget, and why "one operation, one record" survived it
 
 The accumulator is a pure in-memory inverted index with no spill and no
@@ -189,7 +223,8 @@ segments" reasoning:
   pending pages as same-TID continuation records, but its parts are buffered in the
   drain's own memory context and nothing reaches the accumulator until the document
   is complete — so a document mid-assembly at a page boundary has contributed
-  nothing to the chunk being sealed and lands whole in the next one. The check sits
+  nothing to the chunk being sealed and lands whole in the next one, and one that
+  never completes is discarded. The check sits
   before the page's content lock is taken, because sealing allocates pages and
   writes WAL and interrupts are deferred while an LWLock is held.
 - **Build: per document.** Nothing can observe the intermediate states at all —
@@ -785,6 +820,72 @@ text to highlight. Like every other scan-resident accessor (`bm25_score`, `field
 snippet is bound to the active index scan; a bare `@@@` filter answered by `bm25_match` cannot
 produce one.
 
+### 8a. CJK text: why bigrams, why opt-in, why no revision bump
+
+The standard tokenizer cuts runs at separators, and a CJK sentence has none: a whole clause
+is one term, so `'検索'` finds only a document whose entire clause is `検索`. Whatever
+fixes that has to survive the two properties the rest of this document leans on. Index and
+query must agree by construction, which is why the answer lives inside the one `bm25_analyze`
+and adds no mode argument to its twelve call sites. And the analyzer fingerprint must be able
+to *see* anything that changes tokenization, because the gate (ADR 0081) is the only thing
+standing between a changed analyzer and a silent miss.
+
+That second property is what rules out a **dictionary segmenter** (MeCab, jieba and the
+like). A segmenter's dictionary and model are data outside everything the fingerprint is
+computed from; updating them would change tokenization with nothing for the gate to notice,
+the failure ADR 0114 was written to close, and it would put ADR 0009's "an index survives a
+binary upgrade" on a third-party file. Overlapping **bigrams** are the standard
+dictionary-free answer (Lucene's `CJKBigramFilter` does the same): a query for `検索`
+finds `全文検索` because both contain the bigram, and no word list is consulted. They are
+approximate segmentation by design, so the false positives (`京都` inside `東京都`) are
+accepted rather than engineered away.
+
+Positions follow from keeping the matcher untouched. The phrase matcher starts a new slot
+wherever a token's position changes (ADR 0085), so giving every bigram the next position
+turns a CJK phrase into consecutive single-token slots with no change to it, and `doclen`
+keeps its meaning (ADR 0086). The price is that positions across a separator look adjacent
+(`"東京都"` matches `東京、京都`). The alternative layout, a gap after each run, would make
+a slop-0 phrase an exact substring test but needs slot offsets in the matcher and its
+recheck, the code whose silent breakage ADR 0077 records, so it was left as a possible later
+revision. Likewise unigrams are not co-indexed: it would fix single-character queries, but
+doubles CJK postings and, since `@@@` is OR over query tokens, would make `'東京'` match every
+document containing 東 or 京. The unspaced single character that remains unfindable
+(`'猫'` against `黒猫`) is the documented residual, with `bm25_wildcard` as the explicit route.
+
+Three decisions keep the option from costing anyone who does not use it. It is **opt-in**
+because the standard tokenizer's treatment of CJK is index content; changing it would cost
+every user a REINDEX for a feature most do not need. The fingerprint
+gains component 8 **only for a non-standard tokenizer**, so a standard index is hashed by the
+same seven steps as before and `BM25_ANALYZER_REVISION` did not move; the CJK path carries its
+own revision instead, which makes a later change to it a REINDEX for `cjk` indexes alone. And
+it is **UTF-8 only**: the table is keyed on code points, and converting from an EUC encoding
+would route through `pg_conversion`, which `CREATE DEFAULT CONVERSION` can redirect, an input
+the fingerprint cannot see. The classification table is therefore hand-written and block-level
+rather than read from the server, whose Unicode tables move with the major. Two normalizations
+are included. Width folding (fullwidth ASCII, halfwidth katakana) is there because both forms
+are ordinary in Japanese data and without it `ＰｏｓｔｇｒｅＳＱＬ` is unfindable by its usual spelling.
+Variation selectors are dropped after a CJK character or a separator (#375, ADR 0130) because
+one is invisible, occurs in Japanese names, and would otherwise split the run it sits in.
+
+Punctuation in the **standard** tokenizer was decided separately, and there the REINDEX was
+accepted (analyzer revision 7, #375, ADR 0130): storing `“quoted”` with its quotes hid
+ordinary English text from ordinary queries. In a UTF-8 database `standard` now splits at the
+`cjk` table's separators. One table serves both, so the two cannot disagree about what a
+dash is, at the price that moving a separator range is a revision bump for both. In
+U+0080–U+00FF its ranges restate the LATIN1 word table, so a text splits the same way in a
+LATIN1 and a UTF-8 database; a test compares the two, because the classifier file stands
+alone and cannot call that table. The other multibyte encodings keep the old rule for the
+reason `cjk` is refused in them.
+
+Snippets needed two changes for the same reason bigrams overlap: adjacent hits share a
+character, so their spans overlap and render as fragmented tags unless merged, and an unspaced
+paragraph is one "word" to the byte-based edge snapper, so the excerpt would collapse to the
+hit. The merge was first specified before the window was chosen, and that was wrong: a run of
+repeated bigrams became one unbounded hit that the emit-whole rule printed past
+`max_num_chars`. The window is chosen over the unmerged hits, as under `standard`, and hits
+inside it merge when the excerpt is emitted (ADR 0129). The binding invariants for all of this
+are in ARCHITECTURE.md (the analyzer section and the landmines).
+
 ## 9. Boolean and wildcard query trees (M6)
 
 M6 adds a *second RHS type* for the `@@@`/`&@@` operators — a **jsonb query object** built by
@@ -1174,6 +1275,15 @@ Honest boundaries of the current design and of this document. Items marked
   as raising it, and a higher floor would still leave a lever (`docs/adr/0025`'s addendum).
   `bm25_score(ctid)` projected out of scan order still reads a heap page per row per scan before
   the hash that answers it (measured, `docs/adr/0103`'s addendum); delegated `@@@` membership
-  still pays for a full ranked build (unmeasured, `docs/adr/0109`'s addendum); a document over
-  the token ceiling is still analyzed in full before it is refused (`docs/adr/0079`'s
-  addendum). Each is a constant factor, not a wrong answer.
+  still pays for a full ranked build (unmeasured, `docs/adr/0109`'s addendum). Each is a
+  constant factor, not a wrong answer. (Another, analyzing a document over the token ceiling in
+  full before refusing it, was closed by #374: `docs/adr/0079`'s 2026-12-17 addendum.)
+- **CJK support is bigram approximation, with four named gaps (`docs/adr/0129`).**
+  Single-character queries match only one-character runs; a phrase can match across a
+  separator; a bigram can match inside a longer word; and the off-index `@@@` filter over a
+  `cjk` column compares whole runs, so it can return fewer rows than the index path with no
+  message, because `bm25_match(text,text)` cannot find the index (ADR 0078). Refusing CJK
+  input there would break standard indexes over CJK text, where its answer is right, so it is
+  documented and pinned instead. `cjk` is also refused outside UTF-8, which leaves
+  `EUC_JP` and `EUC_KR` databases on the standard tokenizer; a pinned per-encoding
+  conversion table is the larger piece of work that would lift that.

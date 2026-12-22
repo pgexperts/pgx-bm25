@@ -2,7 +2,8 @@
 id: 0079
 title: The builder enforces the same per-document token ceiling as the pending list, rather than widening tf to uint32
 date: 2026-08-20
-status: Accepted
+status: Superseded
+superseded_by: 0133
 summary: ambuild had no per-document token cap while INSERT rejects above PG_UINT16_MAX, so the same row was accepted or rejected depending on index-creation order — durably, since REINDEX takes the builder path; the builder now applies the same ceiling instead of the alternative of widening BM25PendingTermEntry.tf, which would be an on-disk format break for a case no corpus has.
 ---
 
@@ -115,3 +116,45 @@ about 2000 tokens.
   messages `sql/68`, `sql/77` and `sql/100` pin) and the insert path carrying the count across
   fields. Not done: it costs CPU and statement-scoped memory, no data, and
   `statement_timeout` bounds it.
+
+## Addendum (2026-12-17)
+
+- **TEXT-03(b) / D21 is closed: analysis stops at the ceiling** (#374). `tokenizer = 'cjk'`
+  (ADR 0129) makes every character a token, so the residual above had stopped being only a CPU
+  cost: a 60 MB unspaced CJK value took the inserting backend to 1.5 GB resident before this
+  ceiling refused it, and 0.2 GB after the change. `bm25_analyze_limited` takes a token limit and
+  reports an overflow at the first token past it. Both ingest paths pass what is left of the
+  document's 65,535 tokens, carried across fields, and raise the errors they already had. Their
+  DETAIL now gives a lower bound ("at least 65536 tokens"), because the rest is never counted.
+- **Query text and debug-function input have the same ceiling**, through `bm25_analyze_query`:
+  the right-hand side of `@@@` and `&@@` on every route (index scan, ranked scan, each query-tree
+  leaf, snippet, off-index filter) and the debug functions that run the analyzer. Past it they
+  raise 54000. There is no GUC: the number is the document ceiling, and a query larger than any
+  indexable document is not a search. The left-hand side of the off-index filter is not capped,
+  because it is a column value that need not be in any bm25 index.
+- `sql/156_token_limit_early_stop` pins the stop, the cross-field budget and the exact boundary.
+  `sql/148`'s bytes-per-word slope is now measured under the cap.
+
+## Addendum (2026-12-17, #382)
+
+- **`bm25_snippet`'s field text is capped too.** The field is any text expression, so no
+  ingest ceiling bounds it, and a 60 MB unspaced CJK literal took a backend to about 1.6 GB.
+  It is now analyzed with `bm25_analyze_limited` at 65,535 tokens and highlighted from those
+  tokens, without an error: refusing would fail a whole query over one long value that is only
+  being displayed. A hit only past the limit counts as no hit, so the result is NULL; the
+  excerpt's context is still cut from the whole field, so an occurrence past the limit that
+  falls inside it is not marked. A truncated multibyte sequence past the limit raises only if
+  the field has a hit.
+- **The leaves of a query tree share one cap**, replacing the per-leaf statement in the earlier
+  addendum: with a cap per leaf, 64 leaves could hold about 4.2 million tokens.
+  `bm25_analyze_query_budget` charges each leaf to one budget, started at 65,535 for each
+  analysis of the tree, in the exhaustive scorer and in `bm25_snippet`; a tree whose leaves
+  together pass it raises the same 54000 error. The snippet skips `must_not` leaves, so it
+  never refuses a tree the scan accepted. Wildcard leaves bypass the analyzer and keep their
+  own expansion limit. A plain text query and a single-leaf tree keep the limit as before.
+- **Decided against** (issue #382 closed without code for these, PR #387): a cap on the
+  left-hand side of the off-index filter, which would make filters over long unindexed values
+  fail, as stated above; a byte limit for text that emits no tokens, which costs CPU time only,
+  is cancellable, and would reject documents that index today; and early stops in the three
+  debug functions `bm25_debug_accum`, `bm25_debug_accum_multi` and
+  `bm25_debug_pending_append`, which are not executable by PUBLIC.

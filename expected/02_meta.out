@@ -5,7 +5,7 @@ CREATE INDEX docs_bm25 ON docs USING bm25_native (body);   -- empty build path
 SELECT ndocs, format_version, k1, b FROM bm25_stats('docs_bm25');
  ndocs | format_version | k1  |  b   
 -------+----------------+-----+------
-     0 |              8 | 1.2 | 0.75
+     0 |             10 | 1.2 | 0.75
 (1 row)
 
 DROP TABLE docs;

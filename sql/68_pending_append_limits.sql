@@ -31,11 +31,23 @@ CREATE INDEX pal_idx ON pal USING bm25_native (body);
 --     ... WHERE body @@@ 'alpha' -> 0   (silently gone, permanently)
 --
 -- A row present in the table and unfindable through its index, with the loss
--- landing at seal time rather than at INSERT. The size pre-check caps total_tok
--- far below 65535, so the counter can no longer reach the wrap and the document
--- is refused loudly, at INSERT, like any other oversized one.
-INSERT INTO pal SELECT 1, trim(repeat('alpha ', 65536));
-SELECT count(*) AS rows_after_rejected_insert FROM pal;
+-- landing at seal time rather than at INSERT. The first fix refused the document: a
+-- size pre-check capped total_tok at 65535, below the wrap. Since v10 (ADR 0133) the
+-- ceiling is 1,048,575 and the wrap is excluded by TYPE instead: e_tf is uint32, and
+-- what reaches the on-disk uint16 is one piece's tf, which a page bounds. So the
+-- document is accepted, and the case pins what the bug lost: it is still found after
+-- the seal, with its full tf. (In its own index: a seal here would change what the
+-- cases below exercise, which is the pending list.)
+CREATE TABLE palw (id int, body text);
+CREATE INDEX palw_idx ON palw USING bm25_native (body);
+INSERT INTO palw SELECT 1, trim(repeat('alpha ', 65536));
+SET enable_seqscan = off;
+SELECT count(*) AS wrap_doc_found_pending FROM palw WHERE body @@@ 'alpha';
+SELECT bm25_seal('palw_idx');
+SELECT count(*) AS wrap_doc_found_sealed FROM palw WHERE body @@@ 'alpha';
+RESET enable_seqscan;
+SELECT term, tf FROM bm25_debug_postings('palw_idx');
+DROP TABLE palw;
 
 -- ---------------------------------------------------------------- size guard
 -- The report's repro: ~28k mostly-distinct tokens. This used to be REJECTED (the

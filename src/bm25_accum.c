@@ -47,6 +47,8 @@
 #include "utils/tuplestore.h" /* tuplestore_begin_heap/putvalues -- funcapi.h stopped
                                  * pulling this in transitively as of PG19 */
 
+#define ACCUM_INLINE_POS 2
+
 typedef struct AccumPosting
 {
     uint32  local_docid;
@@ -54,13 +56,25 @@ typedef struct AccumPosting
     uint32  tf;
     /* M4 positions: the ascending per-(doc,field) 0-based token ordinals of every
      * occurrence of this term in this posting. npos == tf by construction (one
-     * position recorded per token occurrence). Grown in a->cxt; NULL until the first
-     * occurrence. The seg builder emits one [tf-count][deltapos x tf] POS frame from this.
+     * position recorded per token occurrence); a list longer than ACCUM_INLINE_POS is
+     * grown in a->cxt. The seg builder emits one [tf-count][deltapos x tf] POS frame from this.
      * Only the seal (add_field_tokens) path fills it; the merge path (add_posting)
-     * leaves it NULL/0 (C-POS-MERGE replays positions separately). */
-    uint32 *pos;
+     * leaves it empty (C-POS-MERGE replays positions separately).
+     *
+     * Up to ACCUM_INLINE_POS positions are stored in the posting itself (#399): most
+     * postings carry one or two occurrences, and a separate palloc for each list cost
+     * 16 bytes plus a chunk header per posting -- per TERM for a near-distinct document,
+     * where it was a large share of the accumulator. cappos says which arm holds the
+     * list: at most ACCUM_INLINE_POS means inl[], more means heap. On a 64-bit build the
+     * union costs no space, since the two slots are as wide as the pointer they overlay. Read through
+     * accum_posting_pos, never the arms directly. */
     uint32  npos;
     uint32  cappos;
+    union
+    {
+        uint32 *heap;
+        uint32  inl[ACCUM_INLINE_POS];
+    }       pos;
 } AccumPosting;
 
 typedef struct AccumTerm
@@ -73,6 +87,14 @@ typedef struct AccumTerm
     uint32          last_docid; /* docid of the posting at post[npost-1], or UINT32_MAX */
     uint32          last_field; /* field_id of the posting at post[npost-1] (paired guard) */
 } AccumTerm;
+
+/* The storage holding a posting's positions: the inline array while it fits, the heap
+ * list once it has grown past it (see AccumPosting). */
+static inline uint32 *
+accum_posting_pos(AccumPosting *pp)
+{
+    return pp->cappos <= ACCUM_INLINE_POS ? pp->pos.inl : pp->pos.heap;
+}
 
 /*
  * dynahash key: the term itself, as (pointer, length), hashed with hash_bytes and
@@ -193,15 +215,6 @@ struct BM25Accum
     Size            baseline;
 };
 
-/* palloc on first growth, repalloc after. Caller has already switched to a->cxt.
- * For the SMALL, bounded arrays only -- see repalloc_or_alloc_huge for the ones
- * whose size scales with the corpus. */
-static void *
-repalloc_or_alloc(void *ptr, Size sz)
-{
-    return (ptr == NULL) ? palloc(sz) : repalloc(ptr, sz);
-}
-
 /*
  * The corpus-scaling growth sites, PEND-12.
  *
@@ -217,14 +230,14 @@ repalloc_or_alloc(void *ptr, Size sz)
  * THE MEMORY BUDGET DOES NOT MAKE THESE UNREACHABLE, which is the whole reason
  * both fixes are needed. Below a 1 GB budget the seal fires long before any single
  * array reaches the cliff (growth between checks is bounded: at most one document's
- * tokens on the build path -- itself capped at 65 535 by ADR 0079 -- and at most
+ * tokens on the build path -- itself capped at 1,048,575 by ADR 0133 -- and at most
  * one input segment on the merge path). But maintenance_work_mem legally and
  * commonly exceeds 1 GB, and there the budget permits exactly the residency these
  * calls have to express. So: the budget makes the cliff unreachable below 1 GB
  * budgets, the HUGE flag makes it unreachable above them.
  *
  * The per-posting pos[] list is deliberately NOT converted: npos == tf, and tf is
- * capped at 65 535 on both ingest paths (ADR 0079), so it tops out at 256 KB.
+ * capped at 1,048,575 on both ingest paths (ADR 0133), so it tops out at 4 MB.
  *
  * This is the shape tuplesort uses for memtuples -- an array first allocated with
  * plain palloc and later grown with repalloc_huge -- so the mixed pairing is the
@@ -391,7 +404,12 @@ bm25_accum_over_budget(BM25Accum *a, Size budget)
  *     the unbounded spin this estimator was written to prevent.
  *   terms: one dynahash entry, one AccumTerm, and the term string plus its initial
  *     8-posting array. AVG_TERM_ALLOC is the one number here that is a judgement
- *     rather than a sizeof, and it is deliberately generous.
+ *     rather than a sizeof, and it is deliberately generous -- more so since #399,
+ *     which starts a term's postings array at ONE slot and keeps up to two positions
+ *     inside the posting, so the 8-slot charge and the 4-bytes-per-position charge now
+ *     both over-count. Left as it was on purpose: over-estimating is the safe
+ *     direction (see below), and recalibrating would move which merges the trim
+ *     accepts, which that change did not set out to do.
  *   docs: an AccumDoc, its per-field doclen vector, and its key slot.
  *
  * Tombstoned documents are not replayed, and the charges above account for that
@@ -618,7 +636,7 @@ accum_find_or_add_term(BM25Accum *a, const char *term, int termlen)
         t->term = palloc(termlen);
         memcpy(t->term, term, termlen);
         t->termlen = termlen;
-        t->cappost = 8;
+        t->cappost = 1;
         t->post = palloc(sizeof(AccumPosting) * t->cappost);
         t->npost = 0;
         t->last_docid = PG_UINT32_MAX;
@@ -723,9 +741,8 @@ bm25_accum_add_field_tokens(BM25Accum *a, uint32 local_docid,
             pp->local_docid = local_docid;
             pp->field_id = field_id;
             pp->tf = 1;
-            pp->pos = NULL;                 /* lazily grown below */
             pp->npos = 0;
-            pp->cappos = 0;
+            pp->cappos = ACCUM_INLINE_POS;  /* inline until it outgrows it */
             t->npost++;
             t->last_docid = local_docid;
             t->last_field = field_id;
@@ -736,10 +753,22 @@ bm25_accum_add_field_tokens(BM25Accum *a, uint32 local_docid,
          * list stays sorted; the builder delta-encodes it as-is. */
         if (pp->npos == pp->cappos)
         {
-            pp->cappos = pp->cappos ? pp->cappos * 2 : 4;
-            pp->pos = repalloc_or_alloc(pp->pos, sizeof(uint32) * pp->cappos);
+            uint32  newcap = pp->cappos * 2;
+
+            if (pp->cappos <= ACCUM_INLINE_POS)
+            {
+                /* Leaving the inline array: copy it out before the union's pointer
+                 * arm overwrites it. */
+                uint32 *heap = palloc(sizeof(uint32) * newcap);
+
+                memcpy(heap, pp->pos.inl, sizeof(uint32) * pp->npos);
+                pp->pos.heap = heap;
+            }
+            else
+                pp->pos.heap = repalloc(pp->pos.heap, sizeof(uint32) * newcap);
+            pp->cappos = newcap;
         }
-        pp->pos[pp->npos++] = (uint32) toks[i].pos;
+        accum_posting_pos(pp)[pp->npos++] = (uint32) toks[i].pos;
     }
 
     MemoryContextSwitchTo(old);
@@ -842,9 +871,8 @@ bm25_accum_add_posting(BM25Accum *a, const char *term, int termlen,
     t->post[t->npost].tf = tf;
     /* Merge path does not carry positions here (C-POS-MERGE replays them). Init the
      * list empty so the builder's per-posting frame emit is well-defined. */
-    t->post[t->npost].pos = NULL;
     t->post[t->npost].npos = 0;
-    t->post[t->npost].cappos = 0;
+    t->post[t->npost].cappos = ACCUM_INLINE_POS;
     t->npost++;
     t->last_docid = local_docid;
     t->last_field = field_id;
@@ -936,11 +964,14 @@ bm25_accum_add_positions_to_last(BM25Accum *a, const char *term, int termlen,
                         "(local_docid %u field %u): position stream desync",
                         npos, pp->tf, pp->local_docid, field_id)));
 
-    if (npos > 0)
+    if (npos > ACCUM_INLINE_POS)
     {
         pp->cappos = npos;
-        pp->pos = palloc(sizeof(uint32) * npos);
-        memcpy(pp->pos, positions, sizeof(uint32) * npos);
+        pp->pos.heap = palloc(sizeof(uint32) * npos);
+    }
+    if (npos > 0)
+    {
+        memcpy(accum_posting_pos(pp), positions, sizeof(uint32) * npos);
         pp->npos = npos;
     }
     MemoryContextSwitchTo(old);
@@ -1148,7 +1179,7 @@ bm25_accum_posting_positions(BM25Accum *a, uint32 i, uint32 j, uint32 *npos)
 {
     AccumPosting *pp = &a->terms[i].post[j];
     *npos = pp->npos;
-    return pp->pos;
+    return pp->npos > 0 ? accum_posting_pos(pp) : NULL;
 }
 
 ItemPointer

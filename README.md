@@ -20,8 +20,7 @@ replication from core.
 - **PostgreSQL 17, 18 or 19**, with the matching server development headers
   (`postgresql-server-dev-NN` on Debian/Ubuntu, or a source/`pg_config`-visible
   install). CI builds and tests against all three majors, and every one of them
-  gates. Until PostgreSQL 19.0 is released, the PG19 legs run its newest
-  release candidate.
+  gates.
 - A C toolchain (`gcc`/`clang`, `make`) and `pg_config` for the target install.
 
 Minimum PostgreSQL 17 — PG16 is not supported (its planner cannot order-then-tiebreak
@@ -111,7 +110,10 @@ LIMIT  10;
     as plain text: off the index they cannot be told from a real scope such as
     `'title:2024'`, so the operator refuses rather than guess;
   - a quoted phrase raises `feature_not_supported` as well;
-  - the default English analyzer is used whatever the index's `language`.
+  - the default English analyzer is used whatever the index's `language`, and the
+    standard tokenizer whatever the index's `tokenizer`: over a `tokenizer = 'cjk'`
+    index, CJK text is compared as whole runs and the filter can return fewer rows
+    than the index path (see *CJK text* below).
 - **`&@@ (text, text)`** — order-by operator; drives ranked top-N via
   `amcanorderbyop`. Pair it with a `WHERE … @@@ …` filter as shown: the filter is
   what lets the index answer the query. `ORDER BY body &@@ 'q'` on its own does not
@@ -366,7 +368,8 @@ PostgreSQL's own Snowball dictionaries via `ts_lexize` — split → lowercase �
 stopword removal → stemming — identically at index and query time, so a query
 for `negligent` matches a document indexed as `negligence`. The analyzer is fixed at
 `CREATE INDEX` (reloptions `language`, `stopwords`, `tokenizer`; defaults
-`language = 'english'`, `stopwords = 'default'`). There is also an `analyzer`
+`language = 'english'`, `stopwords = 'default'`, `tokenizer = 'standard'`; the other
+`tokenizer` value, `'cjk'`, is described under *CJK text* below). There is also an `analyzer`
 reloption, which is **reserved surface and selects nothing** — there is one
 analyzer pipeline — so it accepts only its default `'english'` and is rejected
 otherwise rather than being silently ignored. Every one of these is validated at
@@ -425,6 +428,18 @@ match core would find. See
 
 Words are split and case-folded by **character**, not by byte, so accented and
 non-Latin text is indexed whole rather than shredded at each multibyte character.
+In a UTF-8 database, punctuation outside ASCII separates words just as ASCII punctuation
+does: curly quotes, dashes, the ellipsis, CJK and fullwidth punctuation, the no-break
+space, guillemets and the middle dot. So `“quoted”` is found by `quoted`, `John’s` by
+`john`, and `don’t` splits like `don't`. The list is fixed in the extension and shared with
+the `cjk` tokenizer: the general, supplemental and CJK punctuation blocks, the vertical and
+small-form punctuation (U+FE10–FE1F, U+FE30–FE6F), the fullwidth signs at U+FFDD–FFEF, and
+everything in U+0080–U+00FF that is not a letter, which includes the soft hyphen, `²` and
+`½`. Anything else stays in the word, including the zero-width
+joiners (U+200C, U+200D), fullwidth letters and digits (stored as written), and symbols
+such as `€` and `→`: the fullwidth yen sign `￥` splits a word and `€` does not. In
+`EUC_*` and `MULE_INTERNAL` every multibyte character, punctuation included, is a word
+character.
 In a single-byte server encoding (`LATIN1`, `WIN1251`, `KOI8R`, …) a non-ASCII
 byte is a word character exactly when the encoding maps it to a letter or digit,
 decided by a fixed table generated from PostgreSQL's own conversion maps at a pinned
@@ -541,6 +556,139 @@ unaffected; they go through the stemmer on both sides.
 > `<language>_stem` dictionary now fails at `CREATE INDEX`, even on an empty table,
 > because the fingerprint lexizes it. It was already refused at `INSERT`.
 
+> **`REINDEX` every index (analyzer revision 7).** In a UTF-8 database the `standard`
+> tokenizer now separates words at non-ASCII punctuation (above); it used to store
+> `“quoted”` with its quotes. The revision is part of every fingerprint, so every index is
+> refused until it is rebuilt, whatever its tokenizer or encoding. Scans fail with
+> `bm25: analyzer fingerprint mismatch (query …, index …); REINDEX or set
+> require_analyzer_match = false`, and `INSERT` and non-HOT `UPDATE` with
+> `bm25: analyzer fingerprint mismatch on insert (row …, index …)`.
+>
+> **`require_analyzer_match = false` is not a safe workaround here**, although the message
+> names it: the index still holds the old terms, so queries silently miss rows, and rows
+> written meanwhile are stored under the new rule beside them. Only an index whose text
+> holds nothing the new rules touch keeps the same terms: a database in another encoding, a
+> `cjk` index over text with no variation selectors and nothing in U+0080–U+00FF but
+> letters, a UTF-8 `standard` index over text with
+> none of the new separators. There the `REINDEX` only restamps.
+>
+> Queries change with the terms:
+>
+> - `don’t` is now two words, like `don't`, and both are English stopwords. A phrase can
+>   cross the punctuation: `"word dash"` matches `word—dash`.
+> - `bm25_term` on text with punctuation inside it (`word—dash`) raises `analyzes to 2
+>   terms`. Use `bm25_match_terms` or `bm25_phrase`.
+> - A wildcard is matched against stored terms, and none now starts with a quote: write
+>   `quot*`, not `“quot*`, which matches nothing.
+
+### CJK text (`tokenizer = 'cjk'`)
+
+The default tokenizer ends a word only at a space or punctuation, so a Chinese,
+Japanese or Korean clause is **one term**: `body @@@ '検索'` finds only a document where
+`検索` is a whole clause, and an unspaced run over the 2047-byte term cap (about 680 CJK characters)
+is dropped with only a `NOTICE`.
+`tokenizer = 'cjk'` is an opt-in alternative:
+
+```sql
+CREATE INDEX docs_bm25 ON docs USING bm25_native (body) INCLUDE (id)
+    WITH (key_field = 'id', tokenizer = 'cjk');
+
+SELECT id FROM docs WHERE body @@@ '検索' ORDER BY body &@@ '検索' LIMIT 10;
+```
+
+**What it indexes.** Runs of Han, kana and Hangul become **overlapping bigrams**:
+`全文検索` is stored as `全文`, `文検`, `検索`, and a lone CJK character as itself.
+Hangul is bigrammed too (`한국어를` gives `한국`, `국어`, `어를`), so a query for the stem
+`한국어` finds a word carrying a particle. CJK and general punctuation (`、。「」—`
+and so on) separate runs. Latin letters and digits keep the
+normal pipeline (stemming, stopwords, `language`); bigrams skip the dictionary, the
+stoplist and the case fold, so they do not depend on `language` or on the database
+collation. Text with no CJK script, no fullwidth or halfwidth form and no variation selector
+tokenizes exactly as under `standard`. There is no dictionary segmenter (MeCab, jieba and the like), so this is
+approximate segmentation, not linguistic word breaking; Thai, Lao, Khmer and Myanmar stay
+whole-run tokens. The classification table is built into the extension and reads no
+locale, so it does not change with the PostgreSQL major.
+
+**UTF-8 databases only.** In any other encoding (`EUC_JP`, `EUC_KR`, `SQL_ASCII`, …)
+`CREATE INDEX`, `ALTER INDEX … SET (tokenizer = 'cjk')` and the four-argument debug
+tokenizer fail with `0A000` (`tokenizer "cjk" requires a UTF8 database`) before anything is
+created. The standard tokenizer is unaffected in every encoding. An unknown value is
+`22023`.
+
+**Width folding.** Fullwidth ASCII folds to ASCII (`ＰｏｓｔｇｒｅＳＱＬ` is found by
+`postgresql`, `１２３` by `123`), and halfwidth katakana folds to fullwidth with voiced
+marks composed (`ｶﾞｲﾄﾞ` equals `ガイド`). Nothing else is normalized: Traditional and
+Simplified forms, hiragana and katakana, and decomposed and precomposed kana stay distinct.
+
+**Variation selectors.** A selector (U+FE00–U+FE0F, U+E0100–U+E01EF) after a CJK character or
+a separator is dropped from terms (the first four in a row; any further ones form a word of
+their own), so `葛飾` matches whether the text, the query, both or
+neither carry one, and glyph variants are not told apart. Snippets still show the original
+text. After any other character (a letter, most emoji) a selector stays in the word, as under
+`standard`.
+
+**Switching.** `tokenizer` needs a `REINDEX` like `language`: the analyzer fingerprint
+refuses a scan or an insert on a mismatched index until then. A `cjk` index is larger than a standard one over the same
+text, because each CJK character after the first in a run adds a term
+(`bench/cjk_build_query.sh`).
+
+**Querying.**
+
+- An unquoted query is OR over its bigrams, so `'東京都'` means "contains `東京` or
+  `京都`". Ranking puts documents with every bigram first. To require the whole string,
+  quote it (`'"東京都"'`) or use `bm25_phrase`; `~n` slop then counts characters.
+  A phrase is limited to 65 characters, the 64-term phrase cap.
+- `bm25_term` takes one or two CJK characters; three or more raise the usual
+  `analyzes to N terms` error.
+
+**Residuals you should know about.**
+
+- *Single-character queries.* A one-character run matches only a one-character run: `'猫'`
+  finds `猫 と 犬` and not `黒猫がいる`. The same holds for a one-character CJK run at the edge
+  of a longer query, so `'"PostgreSQLは"'` does not match `PostgreSQLは便利`. The explicit route
+  is `bm25_wildcard('body', '猫*')`, which finds every `猫` except one that ends a run of two or
+  more characters (`白猫。`) and is subject to `wildcard_max_expansions`.
+- *Phrase across a separator.* Consecutive positions do not prove adjacency across
+  punctuation: `"東京都"` matches `東京、京都`.
+- *False positives.* Bigrams are not words: `'京都'` matches `東京都`.
+
+**Wildcards.** The pattern takes the width fold before the case fold, and the expander raises
+`22023` (`wildcard pattern "…" cannot match under tokenizer "cjk"`) for a pattern that no
+index term can match: more than two CJK characters, or CJK beside a non-CJK character
+(`全文検*`, `検a*`). CJK terms are one or two characters, so `猫*` and `検索*` work and
+`全文検*` does not. `wildcard_min_prefix` counts bytes, so one CJK character (3 bytes)
+satisfies the default. The star, the prefix floor and the star cap are judged on the folded
+pattern, so `'猫＊'` (fullwidth star) means `'猫*'`, the `＊` in `'猫*＊'` counts as a second
+wildcard, and `'ＡＢ*'` is refused because its prefix is the 2 bytes `ab`.
+`wildcard_max_pattern_length` applies to both the pattern as written and its folded form. One
+exception: `&@@` evaluated with no ranked scan behind it (a projection without the matching
+`ORDER BY`) has no index, so it checks the pattern as written: it refuses `'猫＊'` for having no
+`*`, and accepts `'ＡＢ*'`.
+
+**Off the index.** `bm25_match(text, text)` stays english/standard because it sees two text
+values and cannot find the index (see the `@@@` notes above). When the planner applies
+`@@@` as a filter over a `cjk` column (row-level security, an `OR`, `enable_indexscan =
+off`), CJK text is compared as whole runs and the result can be a subset of the index path's,
+with no message: `body @@@ '検索'` returns the bigram's rows on the index path and none as a
+filter. Keep `cjk` queries on the index path.
+
+**Snippets.** Adjacent bigrams overlap by one character, so `bm25_snippet` merges hits that
+overlap or abut into one marked span (`東京都` is one `<mark>`, not two), and under `cjk` it
+cuts context between any two CJK characters, so unspaced text gets context instead of
+collapsing to the hit. Context is never cut between a character and a combining voiced mark
+(U+3099, U+309A) or variation selector that follows it, and a highlight covers the selectors
+after its characters. `max_num_chars` still bounds the excerpt: the window is chosen over
+the individual hits first, and a single bigram longer than the budget is the only thing
+emitted whole.
+
+**Limits.** A CJK run is never dropped for length, but a run of `n` characters is `n - 1`
+tokens, so the per-document token ceiling below is reached at about **1.05 million CJK
+characters**. Tokenizing CJK text holds 40 to 64 bytes of transient backend memory per
+character (the term, plus its slot in a token array that grows by doubling) and stops at
+the ceiling, so it needs about 65 MB at most beyond the value itself. See
+[`docs/adr/0129`](docs/adr/0129-cjk-bigram-tokenizer.md) for the decision record and
+[THEORY.md](THEORY.md) for why bigrams.
+
 ### Maintenance and introspection
 
 ```sql
@@ -578,7 +726,16 @@ in prose beside a loop that computes it goes stale silently and this one did.
 Inserts land in a WAL-logged pending list and are sealed into immutable segments
 automatically at a size threshold (the `bm25_native.seal_threshold` GUC, in KB) and
 during `VACUUM`; `bm25_seal()` forces a seal immediately. `VACUUM` also tombstones
-deleted rows and reclaims orphaned pages.
+deleted rows and reclaims orphaned pages. A segment with 15% or more of its documents
+deleted is rewritten without them by the next merge, which `VACUUM` attempts after it
+tombstones; until then the deleted documents still count in the corpus statistics (N and
+the average document length) that every score uses. That holds for an index of a single
+segment too (since 1.1; before, a lone segment kept its deleted documents until a second
+segment existed). Such a rewrite copies the whole segment even when it is larger than
+`maintenance_work_mem` (in an autovacuum worker, `autovacuum_work_mem` if set; its default
+of -1 falls back to `maintenance_work_mem`): it logs a
+WARNING naming the segment once its memory passes twice that budget, and inserts into the
+index wait until it finishes. `REINDEX` rebuilds an oversized segment in budget-sized ones.
 
 **Do not run `bm25_seal`, `bm25_merge` or `bm25_upgrade` while a `VACUUM` of a
 write-heavy table is removing dead rows from its bm25 index.** That is `VACUUM`'s
@@ -654,7 +811,19 @@ error: the operation publishes the segment it has and starts a new one, so a cor
 larger than the budget simply produces more segments. The consequence worth knowing is
 that a persistently small budget puts a floor under the segment count, because merging
 budget-sized segments produces budget-sized segments; if scans slow down as the segment
-count grows, raise `maintenance_work_mem` and run `bm25_merge()`. A family of `bm25_debug_*` functions
+count grows, raise `maintenance_work_mem` and run `bm25_merge()`.
+
+**Sizing the budget's overshoot.** A document is never split between two segments, so the
+segment being built when the budget is crossed still takes the whole of its current
+document: a build or seal can hold the budget plus one document's postings, roughly 250
+bytes per distinct term in that document (one posting each; repeated terms cost far less).
+For a seal, the pending list's buffered copy of that document comes on top. The worst
+case is a near-distinct document at the 1,048,575-token ceiling: measured on a plain build
+(`docs/adr/0134`), its `INSERT` peaks at about 240 MB of backend memory, and about
+460 MB when the same `INSERT` also passes `seal_threshold` and seals the pending list.
+Ordinary text, which repeats
+its words, needs a fraction of that. Size `maintenance_work_mem` and the memory left for
+backends with that peak in mind if rows of that size are possible. A family of `bm25_debug_*` functions
 exists for tests and introspection (see `bm25_native--1.0.sql`).
 
 ### Queries on a hot standby
@@ -702,6 +871,20 @@ words are marked wherever they occur in the field, not only where they form the 
 and a field scope in the query is not applied to the snippet (it is given a value, not a
 column).
 
+**Only the first 65,535 tokens of each field value are searched for hits.** The snippet
+analyzes the value again for every row it is called on, so this bounds what one call
+costs; it is not the 1,048,575-token document ceiling, and a stored column can be longer.
+Longer text is not an error. A hit only beyond the limit returns `NULL`, the same as no hit,
+and an occurrence beyond it that falls inside the excerpt is not marked. (Before 1.1 the
+text was analyzed without a limit.)
+
+**It reads the query from a scoring scan.** The snippet highlights the query of the
+`ORDER BY col &@@ q` index scan in the same query; that is the only scan that registers
+its query. Without one -- a bare `WHERE col @@@ q` filter, whether it runs as an index
+scan, a bitmap scan or a sequential scan -- `bm25_snippet` returns `NULL`. This is by
+design: raising an error instead would break queries that call it on rows a scoring scan
+did not produce. Write `... WHERE col @@@ q ORDER BY col &@@ q` to get excerpts.
+
 **The caller's tags are never escaped.** They are markup by contract; escaping them
 would render `<mark>` as visible text. Tags are a trust boundary you own — do not build
 one out of user input.
@@ -712,6 +895,9 @@ ellipses, and the expansion of escaped characters are all outside the budget: an
 spends one character of budget and emits five bytes, so `escape` never changes which
 passage is selected, only how it renders.
 
+On an index with `tokenizer = 'cjk'`, adjacent hits that overlap or abut are merged into one
+marked span and the excerpt may start or end between two CJK characters; see *CJK text*.
+
 ### Document size limits
 
 Since **disk format version 7**, a document's postings may span pending pages, so the old
@@ -719,28 +905,42 @@ Since **disk format version 7**, a document's postings may span pending pages, s
 the default `BLCKSZ`, which `CREATE INDEX` did not share — is gone. A row that a rebuild
 indexes is now also insertable, and article-length text inserts normally.
 
-Two narrower limits remain, and both fail loudly at `INSERT` with
-`ERRCODE_PROGRAM_LIMIT_EXCEEDED`:
+Since **disk format version 9**, a single `(field, term)` entry may span pages too: a term
+repeated so often in one column that its position list outgrows a page is written as
+several pieces, and `CREATE INDEX` and `INSERT` accept the same rows. One limit remains,
+and it fails loudly on both paths with `ERRCODE_PROGRAM_LIMIT_EXCEEDED`:
 
-- **~65,000 tokens per document.** A pending term entry stores its term frequency in 16
-  bits, so a document's total token count must fit `uint16`. A 2000-word article is around
-  2000 tokens.
-- **One `(field, term)` entry, with its position list, must fit a single page.** An
-  entry's term bytes and positions are contiguous and cannot be split. This is reachable
-  only with a very high-multiplicity term — tens of thousands of occurrences of the *same*
-  term in one column — not with a long document.
+- **1,048,575 tokens per document** (since disk format version 10), summed across the
+  row's indexed columns. A 2000-word article is around 2000 tokens, and a
+  2,000,000-character document has at most about a million. The limit bounds what one
+  `INSERT` allocates and how long it holds the index's pending-list lock: a maximal
+  document takes 0.2-0.8 s and up to about 240 MB of backend memory to append, the most
+  for a near-distinct document (measured in `docs/adr/0133` and, after 1.1 cut the
+  per-term cost, `docs/adr/0134`; see "Sizing the budget's overshoot" for the seal). Under `tokenizer = 'cjk'` a run of `n` CJK characters is `n - 1`
+  tokens, so a document of more than about 1.05 million CJK characters reaches the
+  ceiling. Tokenizing stops at the first token past the limit, so a very large value is not
+  analyzed in full to be refused.
+
+Query text has a lower limit of its own: a search string, or a query tree whose leaves
+together produce more than 65,535 tokens, is refused with the same `SQLSTATE`. Wildcard patterns are
+not counted; they have their own expansion limit.
 
 An index's `min_read_version` — the floor it advertises to older binaries — tracks
-capabilities it has actually USED, not what the writing binary can do. Two pending-record
-capabilities raise it, both in the same WAL record as the write that needs them: the
-page-spanning documents of disk format version 7 (floor 7), and the per-field
+capabilities it has actually USED, not what the writing binary can do. Three pending-record
+capabilities raise it, each in the same WAL record as the write that needs it: the
+page-spanning documents of disk format version 7 (floor 7), the per-field
 document-length array of disk format version 8, which every pending record carries
-(floor 8). An index that is built and never written to keeps
+(floor 8), a split `(field, term)` entry of disk format version 9 (floor 9), and a
+document of more than 65,535 tokens, which disk format version 10 admits (floor 10). The
+last two are raised only by a document that actually holds one. Once raised the floor stays, so an older
+binary refuses the index until it is rebuilt with that binary. An index that is built and never written to keeps
 whatever floor it had, because a plain `CREATE INDEX` writes no pending records at all.
 (`CREATE INDEX CONCURRENTLY` is different: its validate phase inserts the rows the build
 missed, so it can raise the floor by itself.) See
-`docs/adr/0038-pending-document-spanning.md` and
-`docs/adr/0086-doclen-is-a-source-run-count-stored-per-field-in-pending.md`.
+`docs/adr/0038-pending-document-spanning.md`,
+`docs/adr/0086-doclen-is-a-source-run-count-stored-per-field-in-pending.md`,
+`docs/adr/0131-pending-term-entry-pieces.md` and
+`docs/adr/0133-document-token-ceiling-1048575.md`.
 
 ### Query memory limits
 
@@ -796,6 +996,10 @@ one built by an older extension version. In practice this means:
   an index's floor is refused with a clear error naming the required version;
   an index too old for a binary's oldest-readable generation is refused with
   a `REINDEX` hint.
+
+This covers the disk format only. A change to the analyzer needs a `REINDEX` whatever the
+format does, and analyzer revision 7 (non-ASCII punctuation separates words) is one for
+every index: see the upgrade notes under the analyzer options above.
 
 **Ranking change: all-NULL rows (issue #299).** `CREATE INDEX` and `REINDEX` used to count
 a row whose indexed text columns are all NULL as a document, which an `INSERT` never did.

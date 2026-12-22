@@ -36,6 +36,9 @@
 -- so sql/148 can show where a cancel takes effect in a single session.
 -- bm25_native.debug_cancel_after is the fifth, PGC_SUSET with it: a work-unit
 -- threshold that holds such a cancel back so it lands mid-loop (sql/66, sql/80).
+-- bm25_native.debug_fail_append_part (ADR 0132) is the sixth, PGC_SUSET with them: it
+-- makes an INSERT fail partway through its pending append, leaving the first records of
+-- a document on the shared chain, so sql/160 can test an incomplete document.
 --
 -- The census below is the point of this section, not scenery: it is the only place
 -- that fails when a new bm25_native.* GUC lands at the wrong context, which is
@@ -66,6 +69,7 @@ SELECT name, setting, context
  bm25_native.debug_cancel_after          | 0       | superuser
  bm25_native.debug_cancel_at             |         | superuser
  bm25_native.debug_count_slicing         | off     | superuser
+ bm25_native.debug_fail_append_part      | 0       | superuser
  bm25_native.debug_pause                 |         | superuser
  bm25_native.max_match_memory            | 262144  | user
  bm25_native.seal_threshold              | 4096    | user
@@ -74,7 +78,7 @@ SELECT name, setting, context
  bm25_native.wildcard_max_pattern_length | 256     | superuser
  bm25_native.wildcard_max_stars          | 8       | superuser
  bm25_native.wildcard_min_prefix         | 3       | superuser
-(12 rows)
+(13 rows)
 
 CREATE ROLE bm25_h4_user NOLOGIN;
 GRANT USAGE ON SCHEMA public TO bm25_h4_user;

@@ -276,3 +276,11 @@ Not covered by a regression test, and deliberately: reaching the cliff needs a
   and > 0" at the leaf. That still let a single denormal weight underflow `boost * idf` to 0
   and a weight near `DBL_MAX` overflow it, so a scoring leaf's folded boost must now lie in
   [1e-6, 1e6], at the same place and with `must_not` leaves still exempt (ADR 0124, D11).
+
+## Addendum (2026-12-17)
+
+The list in the Consequences of the paths with no token limit (query-side analysis,
+`bm25_snippet`, the debug SRFs) is out of date. Since #374 and #382 (ADR 0079's addenda),
+query text, the debug functions that run the analyzer and `bm25_snippet`'s field text stop at
+65,535 tokens. The left-hand side of the off-index `bm25_match` is the analysis that still has
+none, so it is where the array ceiling described here is the operative bound.

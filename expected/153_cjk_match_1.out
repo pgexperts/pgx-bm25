@@ -1,0 +1,25 @@
+-- 153_cjk_match: matching, ranking, phrases, terms and wildcards over a tokenizer = 'cjk'
+-- index, and the off-index divergence (design spec 2026-12-17, section 4.2).
+--
+-- The index is built over rows 1-10 and rows 11-13 are inserted afterwards, so the first
+-- pass reads a segment plus the pending list; bm25_seal then moves everything into
+-- segments and the second pass must answer identically. Query text is analyzed by the
+-- index's own analyzer, so a query is OR over its bigrams (@@@), BM25 over them (&@@),
+-- and a quoted phrase is a run of consecutive single-token slots.
+--
+-- Pinned residuals, deliberately (the design's N1-N3): a one-character query matches
+-- only a one-character run, so query 13 misses rows 9 and 13; the phrase of query 9
+-- matches row 6, whose two bigrams sit at consecutive positions across a separator,
+-- which does not prove adjacency; the unquoted query 8 also returns row 5, which holds
+-- only one of its two bigrams; the wildcard of query 15 misses row 13, whose only term is
+-- a bigram ending in the character, not beginning with it.
+--
+-- Wildcards (R28): under 'cjk' the pattern is width-folded before it is globbed, so a
+-- halfwidth prefix finds fullwidth terms, and a pattern no one- or two-character CJK term
+-- can match (three CJK characters anywhere in it, or CJK beside a word character) is an
+-- ERROR rather than an empty result. A term query keeps its one-term rule: two CJK
+-- characters are one bigram, four are three. This header stays 7-bit so the skip below
+-- works under any client encoding.
+SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
+\if :skip_test
+\quit

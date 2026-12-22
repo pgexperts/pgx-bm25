@@ -118,33 +118,16 @@ CREATE INDEX tk5_bm ON tk5 USING bm25_native (body)
 INSERT INTO tk5 SELECT g, 'footballklubber' FROM generate_series(1, 10) g;
 SELECT bm25_seal('tk5_bm');
 SELECT ndocs, live_ndocs, total_len, total_tokens FROM bm25_debug_segcat('tk5_bm');
+-- A document's local docid is its row's rank by ctid (sql/61 explains why not id - 1).
+CREATE TEMP TABLE tk5_docid AS
+  SELECT id, row_number() OVER (ORDER BY ctid) - 1 AS docid FROM tk5;
 DELETE FROM tk5 WHERE id > 6;
--- VACUUM hands bulkdelete only REMOVABLE tuples. Another backend in this database
--- holding an older snapshot (in installcheck, an autovacuum worker's ANALYZE) leaves
--- the four deletes "recently dead", and the assertion below then reads 10 / 10 / 50.
--- Wait until no other backend here holds an xmin; sql/17_delete documents the
--- mechanism and why this wait is sufficient, not just a narrower race.
-CREATE FUNCTION pg_temp.wait_for_xmin_horizon() RETURNS void AS $$
-DECLARE
-  deadline timestamptz := clock_timestamp() + interval '30 seconds';
-BEGIN
-  LOOP
-    PERFORM pg_stat_clear_snapshot();   -- else pg_stat_activity is cached per xact
-    EXIT WHEN NOT EXISTS (
-      SELECT 1 FROM pg_stat_activity
-       WHERE datname = current_database()
-         AND pid <> pg_backend_pid()
-         AND backend_xmin IS NOT NULL);
-    IF clock_timestamp() > deadline THEN
-      RAISE EXCEPTION
-        'xmin horizon still held by another backend after 30s; VACUUM cannot reclaim';
-    END IF;
-    PERFORM pg_sleep(0.01);
-  END LOOP;
-END
-$$ LANGUAGE plpgsql;
-SELECT pg_temp.wait_for_xmin_horizon();
-VACUUM tk5;
+-- Tombstoned through bm25_debug_livedocs_clear, which writes bulkdelete's tombstone
+-- (and so its decay) without VACUUM. VACUUM would merge right after: a lone segment 40%
+-- tombstoned is now rewritten (#399), and a rewritten entry carries exact counts, so the
+-- decay this part checks would not be visible.
+SELECT count(bm25_debug_livedocs_clear('tk5_bm', 0, docid)) AS tombstoned
+  FROM tk5_docid WHERE id > 6;
 -- 10 runs -> 6 and 50 tokens -> 30: four documents' worth off each, in lockstep.
 SELECT ndocs, live_ndocs, total_len, total_tokens FROM bm25_debug_segcat('tk5_bm');
 SELECT total_tokens = total_len * 5 AS decay_stayed_proportional

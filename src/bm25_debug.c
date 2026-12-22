@@ -299,7 +299,7 @@ bm25_debug_wand_rank(PG_FUNCTION_ARGS)
     bm25_scan_corpus_stats(index, &snap, &qcfg, NULL,
                            &live_ndocs, fcfg, avgdl_f, fld_ndocs);
 
-    nq = bm25_analyze(&qcfg, VARDATA_ANY(query), VARSIZE_ANY_EXHDR(query), &qtoks);
+    nq = bm25_analyze_query(&qcfg, VARDATA_ANY(query), VARSIZE_ANY_EXHDR(query), &qtoks);
 
     bm25_wand_build_ranking(index, so, &snap, qtoks, nq, live_ndocs,
                             avgdl_f, fld_ndocs, fcfg, BM25_FIELD_ALL, k, NULL);
@@ -1155,7 +1155,7 @@ bm25_wand_stats(PG_FUNCTION_ARGS)
     bm25_scan_corpus_stats(index, &snap, &qcfg, NULL,
                            &live_ndocs, fcfg, avgdl_f, fld_ndocs);
 
-    nq = bm25_analyze(&qcfg, VARDATA_ANY(query), VARSIZE_ANY_EXHDR(query), &qtoks);
+    nq = bm25_analyze_query(&qcfg, VARDATA_ANY(query), VARSIZE_ANY_EXHDR(query), &qtoks);
 
     bm25_wand_build_ranking(index, so, &snap, qtoks, nq, live_ndocs,
                             avgdl_f, fld_ndocs, fcfg, BM25_FIELD_ALL, k, &stats);
@@ -1289,6 +1289,7 @@ bm25_debug_query_parse(PG_FUNCTION_ARGS)
     Jsonb           *jb    = PG_GETARG_JSONB_P(1);
     Relation         index;
     BM25ScanSnapshot snap;
+    BM25AnalyzerConfig cfg;
     BM25FieldConfig  fields[BM25_MAX_FIELDS];
     BM25Query       *tree;
     MemoryContext    parsectx;
@@ -1320,7 +1321,8 @@ bm25_debug_query_parse(PG_FUNCTION_ARGS)
     parsectx = AllocSetContextCreate(CurrentMemoryContext,
                                      "bm25 debug query parse",
                                      ALLOCSET_SMALL_SIZES);
-    tree = bm25_query_parse(jb, fields, snap.field_count, parsectx);
+    bm25_analyzer_config(index, &cfg);
+    tree = bm25_query_parse(jb, &cfg, fields, snap.field_count, parsectx);
 
     initStringInfo(&buf);
     bm25_query_render(tree, &buf);
@@ -1352,6 +1354,7 @@ bm25_debug_query_flatten(PG_FUNCTION_ARGS)
     Jsonb           *jb    = PG_GETARG_JSONB_P(1);
     Relation         index;
     BM25ScanSnapshot snap;
+    BM25AnalyzerConfig cfg;
     BM25FieldConfig  fields[BM25_MAX_FIELDS];
     BM25Query       *tree;
     BM25Query       *leaves[BM25_QUERY_MAX_LEAVES];
@@ -1379,7 +1382,8 @@ bm25_debug_query_flatten(PG_FUNCTION_ARGS)
     parsectx = AllocSetContextCreate(CurrentMemoryContext,
                                      "bm25 debug query flatten",
                                      ALLOCSET_SMALL_SIZES);
-    tree    = bm25_query_parse(jb, fields, snap.field_count, parsectx);
+    bm25_analyzer_config(index, &cfg);
+    tree    = bm25_query_parse(jb, &cfg, fields, snap.field_count, parsectx);
     nleaves = bm25_query_flatten(tree, leaves, BM25_QUERY_MAX_LEAVES);
 
     initStringInfo(&buf);

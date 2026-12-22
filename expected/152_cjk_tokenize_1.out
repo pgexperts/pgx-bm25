@@ -1,0 +1,19 @@
+-- 152_cjk_tokenize: what tokenizer = 'cjk' emits (design spec 2026-12-17, section 4.1).
+--
+-- Under 'cjk' the folded text is cut into runs of one class. Separators (ASCII
+-- punctuation, General and CJK punctuation, the fullwidth leftovers) are dropped; a WORD
+-- run goes through the 'standard' pipeline (dictionary, stoplist, case fold); a CJK run
+-- of n characters emits its n - 1 overlapping bigrams, or the one character when n = 1,
+-- each at its own position. Fullwidth ASCII folds to ASCII and halfwidth katakana to
+-- fullwidth (composing a following voiced mark) before classification.
+--
+-- T(x) is bm25_debug_tokenize(x, 'cjk', 'default', 'english') and P(x) the matching
+-- bm25_debug_analyze_positions. Every expected value here was derived from the design,
+-- not recorded from the code. The test data is chosen so that its case fold is the same
+-- under C and C.UTF-8, which is what lets the folding-collation CI job share this file.
+--
+-- The 'cjk' tokenizer needs a UTF8 database; in any other encoding the suite skips (the
+-- alternative expected file), and t/039_cjk_encodings.pl covers the refusal.
+SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
+\if :skip_test
+\quit

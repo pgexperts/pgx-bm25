@@ -1,0 +1,23 @@
+-- 155_cjk_snippet: bm25_snippet over a tokenizer = 'cjk' index (design spec 2026-12-17,
+-- section 4.7; requirement R31).
+--
+-- Two behaviours are specific to 'cjk'. (a) Adjacent bigrams overlap by one character.
+-- The excerpt window is chosen over the UNMERGED hits, and hits inside it whose source
+-- spans overlap or abut are then wrapped as one marked span: a phrase or a three-character
+-- run is wrapped once, not as a string of overlapping fragments, and a long run of hits
+-- still fits max_num_chars. Hits separated by a separator stay separate. (b) An
+-- excerpt edge may fall between any two units that are not both WORD class, so unspaced
+-- CJK text gets context around the hit; under 'standard' such text is one word and the
+-- excerpt would be the hit alone. Inside a WORD run (ASCII here) the edge still snaps to
+-- the word boundary, and a composed halfwidth pair (a katakana letter and its voiced
+-- mark) is never split. max_num_chars still counts ORIGINAL characters, so a composed
+-- pair spends two.
+--
+-- 'standard' snippets are pinned unchanged by 39_snippet, 84_snippet_escaping_and_char_budget
+-- and 146_snippet_query_trees. Every ranked query pairs WHERE @@@ with ORDER BY &@@ on the
+-- same literal and nothing else (the 39_snippet idiom), so a scored index scan is what
+-- bm25_snippet reads; the outer query sorts by id behind an OFFSET 0 fence. This header
+-- stays 7-bit so the skip below works under any client encoding.
+SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
+\if :skip_test
+\quit

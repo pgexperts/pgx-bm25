@@ -166,38 +166,21 @@ SELECT ndocs, live_ndocs, total_len, total_tokens FROM bm25_debug_segcat('tk5_bm
     10 |         10 |        10 |           50
 (1 row)
 
+-- A document's local docid is its row's rank by ctid (sql/61 explains why not id - 1).
+CREATE TEMP TABLE tk5_docid AS
+  SELECT id, row_number() OVER (ORDER BY ctid) - 1 AS docid FROM tk5;
 DELETE FROM tk5 WHERE id > 6;
--- VACUUM hands bulkdelete only REMOVABLE tuples. Another backend in this database
--- holding an older snapshot (in installcheck, an autovacuum worker's ANALYZE) leaves
--- the four deletes "recently dead", and the assertion below then reads 10 / 10 / 50.
--- Wait until no other backend here holds an xmin; sql/17_delete documents the
--- mechanism and why this wait is sufficient, not just a narrower race.
-CREATE FUNCTION pg_temp.wait_for_xmin_horizon() RETURNS void AS $$
-DECLARE
-  deadline timestamptz := clock_timestamp() + interval '30 seconds';
-BEGIN
-  LOOP
-    PERFORM pg_stat_clear_snapshot();   -- else pg_stat_activity is cached per xact
-    EXIT WHEN NOT EXISTS (
-      SELECT 1 FROM pg_stat_activity
-       WHERE datname = current_database()
-         AND pid <> pg_backend_pid()
-         AND backend_xmin IS NOT NULL);
-    IF clock_timestamp() > deadline THEN
-      RAISE EXCEPTION
-        'xmin horizon still held by another backend after 30s; VACUUM cannot reclaim';
-    END IF;
-    PERFORM pg_sleep(0.01);
-  END LOOP;
-END
-$$ LANGUAGE plpgsql;
-SELECT pg_temp.wait_for_xmin_horizon();
- wait_for_xmin_horizon 
------------------------
- 
+-- Tombstoned through bm25_debug_livedocs_clear, which writes bulkdelete's tombstone
+-- (and so its decay) without VACUUM. VACUUM would merge right after: a lone segment 40%
+-- tombstoned is now rewritten (#399), and a rewritten entry carries exact counts, so the
+-- decay this part checks would not be visible.
+SELECT count(bm25_debug_livedocs_clear('tk5_bm', 0, docid)) AS tombstoned
+  FROM tk5_docid WHERE id > 6;
+ tombstoned 
+------------
+          4
 (1 row)
 
-VACUUM tk5;
 -- 10 runs -> 6 and 50 tokens -> 30: four documents' worth off each, in lockstep.
 SELECT ndocs, live_ndocs, total_len, total_tokens FROM bm25_debug_segcat('tk5_bm');
  ndocs | live_ndocs | total_len | total_tokens 
@@ -263,9 +246,9 @@ SELECT format_version, (feature_flags & 8) = 8 AS trust_bit_after_clear
 -- bit would bless bytes it never wrote.  This is the assertion that fails if the flag is
 -- ever folded into bm25_derive_feature_flags for tidiness.
 SELECT bm25_upgrade('tk5_bm');
-         bm25_upgrade          
--------------------------------
- upgraded 0 segments: v6 -> v8
+          bm25_upgrade          
+--------------------------------
+ upgraded 0 segments: v6 -> v10
 (1 row)
 
 SELECT format_version AS version_did_move,
@@ -273,7 +256,7 @@ SELECT format_version AS version_did_move,
   FROM bm25_stats('tk5_bm');
  version_did_move | upgrade_confers_trust_bit 
 ------------------+---------------------------
-                8 | f
+               10 | f
 (1 row)
 
 -- AND THE DERIVE PATH, which the stanza above does NOT reach and which is where the
@@ -304,9 +287,9 @@ SELECT (feature_flags & 8) = 8 AS trust_bit_before_derive FROM bm25_stats('tk5_b
 (1 row)
 
 SELECT bm25_upgrade('tk5_bm');
-         bm25_upgrade          
--------------------------------
- upgraded 0 segments: v6 -> v8
+          bm25_upgrade          
+--------------------------------
+ upgraded 0 segments: v6 -> v10
 (1 row)
 
 SELECT feature_flags > 0 AS derive_ran,

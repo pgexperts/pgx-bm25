@@ -39,22 +39,18 @@ static void bm25_pending_cycle_cap_validate(uint64 visited, BlockNumber nblocks,
 #define PENDING_PAGE_CAPACITY \
     (BLCKSZ - SizeOfPageHeaderData - MAXALIGN(sizeof(BM25PageOpaque)))
 
-/* Shared errhint for the two limits a document can still hit. The old
- * "document too large for a pending page" ceiling -- ~380 distinct 7-byte stems at the
- * default BLCKSZ, which CREATE INDEX did not share -- is GONE as of v7 (#57): a document
- * now spans pages as same-tid continuation records. What survives is narrower and both
- * cases fail loudly at INSERT:
- *
- *   1. total token count must fit uint16, because BM25PendingTermEntry.tf is 16 bits
- *      on disk (this is also what keeps H7/#47's tf-wrap unreachable);
- *   2. one (field, term) entry plus a doc header must fit one page, since an entry's
- *      term bytes and position blob are contiguous. Only reachable with a very large
- *      position blob, i.e. one term repeated tens of thousands of times in one field. */
+/* Shared errhint for the size refusals an INSERT can still meet. The old "document too
+ * large for a pending page" ceiling -- ~380 distinct 7-byte stems at the default BLCKSZ,
+ * which CREATE INDEX did not share -- is GONE as of v7 (#57), and v9 removed its
+ * successor, "one (field, term) entry must fit a page", by splitting such an entry into
+ * pieces. What a user can meet is the per-document token ceiling, which CREATE INDEX
+ * enforces identically (ADR 0079). The one other refusal that shares this hint, a piece
+ * unable to hold even one position, needs a page smaller than 4 KB (see the append), so
+ * the hint names the ceiling alone. */
 #define BM25_PENDING_TOO_LARGE_HINT \
-    "Since format v7 a document may span pending pages, so this is no longer the old " \
-    "one-page ceiling. What remains is a token-count limit (16-bit term frequency) and " \
-    "a requirement that one (field, term) entry with its positions fit a single page. " \
-    "Reduce the document's token count, or split it across rows."
+    "The limit is on a document's token count, summed across its indexed columns, " \
+    "and CREATE INDEX enforces the same one. Reduce the document's token count, or " \
+    "split it across rows."
 
 /* De-dup key for the append below: (field_id, term bytes). Keyed by CONTENT with
  * no length cap, and holding a POINTER rather than an inline copy -- the bytes
@@ -74,6 +70,64 @@ typedef struct BM25PendEnt
     BM25PendKey     key;
     int             idx;        /* index into the e_* parallel arrays */
 } BM25PendEnt;
+
+/* One on-disk term entry the append will write (v9). For an entry that fits beside a doc
+ * header this is the whole entry, pointing at its e_posblob; an entry that does not is
+ * written as several PIECES, each its own re-encoded blob whose first value is absolute.
+ * `cont` and `more` are what the record packer obeys (see the pending region comment in
+ * bm25_format.h): a piece with `more` set is maximal and must be alone in its record,
+ * and a piece with `cont` set continues the previous record's last entry, so it opens
+ * its own record. A whole entry has neither. */
+typedef struct BM25PendPiece
+{
+    int             ent;        /* distinct-entry index (term bytes, field) */
+    const uint8    *blob;       /* this piece's position blob */
+    uint16          pos_bytes;
+    uint16          tf;         /* positions in this piece */
+    bool            cont;       /* continues the previous piece of the same entry */
+    bool            more;       /* another piece of the same entry follows */
+} BM25PendPiece;
+
+/* One distinct entry's position list during an append (#399). The first
+ * BM25_PEND_INLINE_POS positions live in the entry itself; past that they move to a heap
+ * list whose capacity is the power of two at or above tf, so no capacity field is kept.
+ * Every entry of a near-distinct document has one occurrence, and a palloc'd list for
+ * each cost a chunk per TOKEN of a document at the ceiling. tf says which arm is live. */
+#define BM25_PEND_INLINE_POS 2
+
+typedef union BM25PendPos
+{
+    uint32     *heap;
+    uint32      inl[BM25_PEND_INLINE_POS];
+} BM25PendPos;
+
+static inline const uint32 *
+pend_pos(const BM25PendPos *p, uint32 tf)
+{
+    return tf <= BM25_PEND_INLINE_POS ? p->inl : p->heap;
+}
+
+/* Append position `pos` to a list currently holding `tf` positions. */
+static void
+pend_pos_add(BM25PendPos *p, uint32 tf, uint32 pos)
+{
+    if (tf < BM25_PEND_INLINE_POS)
+    {
+        p->inl[tf] = pos;
+        return;
+    }
+    if (tf == BM25_PEND_INLINE_POS)
+    {
+        /* Leaving the inline array: copy it out before the pointer arm overwrites it. */
+        uint32 *heap = palloc(sizeof(uint32) * BM25_PEND_INLINE_POS * 2);
+
+        memcpy(heap, p->inl, sizeof(uint32) * BM25_PEND_INLINE_POS);
+        p->heap = heap;
+    }
+    else if ((tf & (tf - 1)) == 0)
+        p->heap = repalloc(p->heap, sizeof(uint32) * tf * 2);   /* full: tf is its capacity */
+    p->heap[tf] = pos;
+}
 
 static uint32
 bm25_pendkey_hash(const void *key, Size keysize)
@@ -147,6 +201,15 @@ typedef struct DrainDoc
     BM25Token          *toks[BM25_MAX_FIELDS];   /* per-field, one token per occurrence */
     int                 ntok[BM25_MAX_FIELDS];
     int                 cap[BM25_MAX_FIELDS];
+    /* v9: the last entry added, so a BM25_PENDING_DOC_TERM_CONT record can be checked
+     * against the piece it claims to continue: same field, same term bytes, and a first
+     * position past the predecessor's last. last_term points at that entry's term copy
+     * in cxt, which lives until the next document begins. */
+    bool                have_last;
+    uint16              last_field;
+    uint16              last_termlen;
+    const char         *last_term;
+    uint32              last_pos;
     MemoryContext       cxt;                /* token arrays + term copies; reset per doc */
 } DrainDoc;
 
@@ -156,6 +219,11 @@ drain_doc_init(DrainDoc *d, uint32 field_count)
     uint32 f;
 
     d->active = false;
+    d->have_last = false;
+    d->last_field = 0;
+    d->last_termlen = 0;
+    d->last_term = NULL;
+    d->last_pos = 0;
     d->cxt = AllocSetContextCreate(CurrentMemoryContext,
                                    "bm25 pending drain doc",
                                    ALLOCSET_SMALL_SIZES);
@@ -178,8 +246,8 @@ drain_doc_begin(DrainDoc *d, const BM25PendingDocHeader *dh)
 {
     uint32          f;
 
-    /* Everything the previous document buffered has been flushed, so reclaim it in one
-     * go rather than tracking individual allocations. */
+    /* Everything the previous document buffered has been flushed or discarded (ADR 0132),
+     * so reclaim it in one go rather than tracking individual allocations. */
     MemoryContextReset(d->cxt);
     for (f = 0; f < BM25_MAX_FIELDS; f++)
     {
@@ -188,6 +256,14 @@ drain_doc_begin(DrainDoc *d, const BM25PendingDocHeader *dh)
         d->cap[f] = 0;
     }
     d->active   = true;
+    /* The last_* fields are read only while have_last is set; they are cleared too so
+     * that no compiler has to prove that (gcc's -Wmaybe-uninitialized cannot see the
+     * TERM_CONT refusal that guarantees it, and DrainDoc lives on the drain's stack). */
+    d->have_last = false;
+    d->last_field = 0;
+    d->last_termlen = 0;
+    d->last_term = NULL;
+    d->last_pos = 0;
     d->tid      = dh->tid;
     d->key_type = dh->key_type;
     d->key_size = dh->key_size;
@@ -316,6 +392,7 @@ drain_doc_add_part(DrainDoc *d, const BM25PendingDocHeader *dh, uint32 field_cou
     MemoryContext   old = MemoryContextSwitchTo(d->cxt);
     const char     *scan = (const char *) dh + bm25_pending_doc_entries_off(dh);
     uint32          k;
+    bool            term_cont = (dh->flags & BM25_PENDING_DOC_TERM_CONT) != 0;
 
     for (k = 0; k < dh->ndocterms; k++)
     {
@@ -328,7 +405,7 @@ drain_doc_add_part(DrainDoc *d, const BM25PendingDocHeader *dh, uint32 field_cou
         char           *termcopy;
         /* uint64, not uint32, so the running sum cannot WRAP past the bound below.
          * bm25_varbyte_decode yields a full 32-bit delta, so a hostile or torn blob
-         * could carry `prev` around 2^32 and land back under PG_UINT16_MAX with a
+         * could carry `prev` around 2^32 and land back under BM25_DOC_TOKEN_LIMIT with a
          * non-monotonic position that the check then waves through. Widening the
          * accumulator makes the bound mean what it says; the value is still narrowed
          * to int only after it has been bounded. */
@@ -353,6 +430,22 @@ drain_doc_add_part(DrainDoc *d, const BM25PendingDocHeader *dh, uint32 field_cou
                     (errcode(ERRCODE_INDEX_CORRUPTED),
                      errmsg("bm25: pending posting field %u exceeds field count %u",
                             fld, field_count),
+                     errhint("REINDEX the index.")));
+
+        /* v9: a record flagged TERM_CONT opens with a piece of the entry that ended the
+         * previous record of this document. The append only writes it that way, so a
+         * first entry naming another field or term is a corrupt record, and sealing it
+         * would merge two entries' positions or split one; refuse, as the other decode
+         * checks here do. (Its positions are checked against the predecessor's in the
+         * decode loop below.) */
+        if (k == 0 && term_cont &&
+            (!d->have_last || d->last_field != te->field_id ||
+             d->last_termlen != te->termlen ||
+             memcmp(d->last_term, term, te->termlen) != 0))
+            ereport(ERROR,
+                    (errcode(ERRCODE_INDEX_CORRUPTED),
+                     errmsg("bm25: pending continuation record does not continue the "
+                            "previous record's last term entry"),
                      errhint("REINDEX the index.")));
 
         termcopy = palloc(Max(te->termlen, 1));
@@ -384,7 +477,7 @@ drain_doc_add_part(DrainDoc *d, const BM25PendingDocHeader *dh, uint32 field_cou
              * so a zero delta after the first is corruption. Sealing it would write a
              * repeated position into the segment, where the sealed reader's own
              * ascent check would then refuse every phrase over it. No wrap check
-             * is needed: `prev` is uint64 and bounded to PG_UINT16_MAX by the check
+             * is needed: `prev` is uint64 and bounded to BM25_DOC_TOKEN_LIMIT by the check
              * below on every step. Raising here blocks the seal until REINDEX, as the
              * merge path's own decode checks do (bm25_accum.c, ADR 0027). */
             if (r > 0 && delta == 0)
@@ -404,20 +497,34 @@ drain_doc_add_part(DrainDoc *d, const BM25PendingDocHeader *dh, uint32 field_cou
              * uint32 and skew the sealed segment's avgdl for the whole corpus, where
              * before it was implicitly capped by the record's own entry count.
              *
-             * PG_UINT16_MAX is the right ceiling and not an arbitrary one: both ingest
-             * paths reject a document above PG_UINT16_MAX tokens (#158, ADR 0079), a
+             * BM25_DOC_TOKEN_LIMIT is the right ceiling and not an arbitrary one: both
+             * ingest paths reject a document above that many tokens (ADRs 0079, 0133), a
              * position is a per-field ordinal over that document's SOURCE RUNS, and the
              * analyzer increments it once per run (analyzer revision 5, ADR 0087) -- so
              * a legitimately written position never reaches this bound. The bound held
              * a fortiori when position advanced per lexeme, since runs <= tokens; it is
              * only looser now, never tighter. It also keeps `prev` inside
-             * int range for the (int) cast below. */
-            if (prev > PG_UINT16_MAX)
+             * int range for the (int) cast below. (Up to v9 the ceiling was 65,535; a v9
+             * binary meeting a v10 wide document would raise here, which is what
+             * BM25_MIN_READ_PENDING_WIDE_DOC keeps it from reaching.) */
+            if (prev > BM25_DOC_TOKEN_LIMIT)
                 ereport(ERROR,
                         (errcode(ERRCODE_INDEX_CORRUPTED),
                          errmsg("bm25: pending position " UINT64_FORMAT
                                 " exceeds the %u-token document limit",
-                                prev, (unsigned) PG_UINT16_MAX)));
+                                prev, (unsigned) BM25_DOC_TOKEN_LIMIT)));
+
+            /* v9: the pieces of one entry are cut from one ascending list, so a
+             * continuation's first position lies past its predecessor's last. Without
+             * this, a repeated position would reach the segment just as the zero-delta
+             * check above describes, only across the piece boundary. */
+            if (r == 0 && k == 0 && term_cont && prev <= d->last_pos)
+                ereport(ERROR,
+                        (errcode(ERRCODE_INDEX_CORRUPTED),
+                         errmsg("bm25: pending continuation of field %u starts at position "
+                                UINT64_FORMAT ", not after position %u",
+                                fld, prev, d->last_pos),
+                         errhint("REINDEX the index.")));
 
             d->toks[fld][d->ntok[fld]].ptr = termcopy;
             d->toks[fld][d->ntok[fld]].len = te->termlen;
@@ -425,12 +532,34 @@ drain_doc_add_part(DrainDoc *d, const BM25PendingDocHeader *dh, uint32 field_cou
             d->ntok[fld]++;
         }
 
+        d->have_last = true;
+        d->last_field = te->field_id;
+        d->last_termlen = te->termlen;
+        d->last_term = termcopy;
+        d->last_pos = (uint32) prev;
         scan += entry_len;
     }
     MemoryContextSwitchTo(old);
 }
 
-/* Register the buffered document and hand each field its whole token list. */
+/* Drop the buffered document unregistered: the tracker found it abandoned, a fragment of
+ * an append that stopped between two of its records (ADR 0132). Its buffered tokens die
+ * with the next drain_doc_begin's context reset. DEBUG1 and not a WARNING, for ADR 0069's
+ * reason: a routine abort produces it, and the corrupt version of the state looks the same
+ * here while the checks that tell them apart already run on this walk. */
+static void
+drain_doc_discard(DrainDoc *d)
+{
+    Assert(d->active);      /* invariant: only a document that had a head can be abandoned */
+    ereport(DEBUG1,
+            (errmsg_internal("bm25: drain drops the incomplete pending document (%u,%u)",
+                             ItemPointerGetBlockNumberNoCheck(&d->tid),
+                             (unsigned) ItemPointerGetOffsetNumberNoCheck(&d->tid))));
+    d->active = false;
+}
+
+/* Register the buffered document and hand each field its whole token list. Called only for
+ * a document the tracker found closed; an abandoned one goes to drain_doc_discard. */
 static void
 drain_doc_flush(DrainDoc *d, BM25Accum *a, uint32 field_count)
 {
@@ -462,8 +591,17 @@ drain_doc_flush(DrainDoc *d, BM25Accum *a, uint32 field_count)
      * write into NORMS (re-derived from the same positions by add_field_tokens). They
      * are computed by different code from different inputs -- an explicit array versus a
      * max over decoded positions -- so this is a real cross-check, not a tautology.
-     * Assert-level because a mismatch is a coding error in this AM, not user-reachable
-     * corruption, and because it is per (doc, field) on the bulk seal path.
+     *
+     * It is evaluated only for a CLOSED document, because only closed documents reach this
+     * function. A document whose append stopped between two records (an ERROR or a crash
+     * inside aminsert) carries the whole document's stored lengths while only part of its
+     * tokens reached disk, so the two numbers legitimately differ; that state is ordinary,
+     * reachable from a full disk, and the drain drops it before it gets here (ADR 0132).
+     * This comment used to call any mismatch "a coding error in this AM, not user-reachable
+     * corruption", which was true under v7, when both sides derived the length, and stopped
+     * being true when v8 stored it. On a closed document a mismatch IS a coding error, so
+     * the check stays an Assert, which it must be anyway: it is per (doc, field) on the bulk
+     * seal path.
      *
      * Gated on the array being exactly field_count wide. nfieldlens is the WRITING
      * index's field_count and field_count is the READING one; they are the same
@@ -575,6 +713,25 @@ bm25_pending_tail_page_validate(Page pg, BlockNumber blk)
                            flags)));
 }
 
+/*
+ * bm25_pending_doc_tokens_error -- refuse a document over the BM25_DOC_TOKEN_LIMIT token
+ * ceiling (why it exists: bm25_pending_append_multi's check below).
+ *
+ * Shared with bm25_insert, which stops analysis at the ceiling and raises this before
+ * the append is reached (#374), so one document gets one error whichever check meets it
+ * first. at_least: the count is a lower bound, because analysis stopped early.
+ */
+void
+bm25_pending_doc_tokens_error(int ntok, bool at_least)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+             errmsg("bm25: document has too many tokens for the pending list"),
+             errdetail("The document has %s%d tokens; the limit is %d.",
+                       at_least ? "at least " : "", ntok, BM25_DOC_TOKEN_LIMIT),
+             errhint("%s", BM25_PENDING_TOO_LARGE_HINT)));
+}
+
 /* Append one document's per-field de-duplicated postings to the pending list.
  *
  * A term is de-duplicated WITHIN each field: the same term appearing in two
@@ -665,18 +822,33 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
     HTAB               *seen;
     HASHCTL             hctl;
     int                 total_tok = 0;
-    uint16             *e_field;    /* field_id of each distinct entry */
-    uint16             *e_tf;       /* aggregated tf of each distinct entry */
+    /* Aggregated tf of each distinct entry. uint32 (v10): one term may fill every token
+     * slot of a document, and the ceiling is past uint16 (ADR 0133). */
+    uint32             *e_tf;
     int                *e_tokidx;   /* index into the entry's field token list */
     uint32             *e_fld;      /* which field's toks[] e_tokidx indexes */
     /* M4: per distinct entry, the TRUE ascending occurrence positions (collected in
      * token order during de-dup) and the delta-varbyte encoding of that list. The
      * blob is what the drain feeds to the accumulator so an inserted-then-sealed doc
      * carries real positions (not fabricated ordinals) into the POS chain. */
-    uint32            **e_pos;      /* ascending positions of each distinct entry */
-    int                *e_poscap;   /* allocated slots in e_pos[j] (grows by doubling) */
-    uint8             **e_posblob;  /* delta-varbyte encoding of e_pos[j] */
-    uint16             *e_posbytes; /* byte length of e_posblob[j] */
+    /* Ascending positions of each distinct entry, read through pend_pos (#399: two
+     * inline, then a heap list whose capacity is the power of two at or above tf). */
+    BM25PendPos        *e_pos;
+    uint8              *blobslab;   /* every entry's blob, in one allocation (#399) */
+    Size                bloboff;
+    uint8             **e_posblob;  /* delta-varbyte encoding of e_pos[j], in blobslab */
+    /* Byte length of e_posblob[j]. Size, not uint16 (v9): a whole entry's blob may
+     * outgrow a page now that such an entry is split, and only each PIECE has to fit
+     * the on-disk uint16 (see the split below). */
+    Size               *e_posbytes;
+    /* v9: what each record actually writes -- whole entries, and the pieces of split
+     * ones -- in write order. See BM25PendPiece. */
+    BM25PendPiece      *pieces;
+    int                 npieces = 0;
+    int                 cappieces;
+    bool                has_split = false;  /* the document holds a split entry */
+    Size                entmax;     /* the most one entry may occupy beside the header */
+    int                 ip;         /* piece cursor */
     int                 ndistinct = 0;
     uint32              doclen = 0;
     /* v8: the per-field doclens written into every record of this document. */
@@ -684,7 +856,7 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
     Size                hdrspan;    /* header + doclen array, MAXALIGN'd */
     uint32              f;
     int                 j;
-    int                 j2;         /* entry cursor within the part being written */
+    int                 i2;         /* piece cursor within the part being written */
     int                 part;       /* 0-based record ordinal for this document */
 
     /* Callers pass meta.field_count, which bm25_meta_validate has already bounded to
@@ -716,43 +888,28 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
     }
     hdrspan = bm25_pending_doc_header_size(field_count);
 
-    /* Reject a document with too many TOKENS before doing any per-token work.
+    /* Reject a document with too many TOKENS before doing any per-token work: the same
+     * ceiling CREATE INDEX applies (ADR 0079), checked here too for the callers that do
+     * not analyze under a budget (bm25_insert does, and refuses first, #374).
      *
-     * This used to be a page-capacity check (need >= MAXALIGN(header) + total_tok, since
-     * every token contributes at least one varbyte byte to some entry's position blob),
-     * which is what capped an INSERT at one page's worth of document. v7 lets a document
-     * span pages, so that bound is gone -- but the check itself cannot simply be deleted,
-     * because H7/#47 leaned on it for a second, unrelated reason:
-     *
-     *   e_tf below is uint16, and so is BM25PendingTermEntry.tf ON DISK. A term occurring
-     *   more than 65535 times in one field wraps the counter to 0 during de-dup, which
-     *   yields a zero-length position blob, a small `need`, and an ACCEPTED document
-     *   carrying tf = 0 -- present in the table and unfindable through its index, with the
-     *   loss landing at seal time. The old page bound capped total_tok far below 65535 as
-     *   a side effect, so the wrap was unreachable.
-     *
-     * Keep that guarantee explicitly rather than by accident: a document's total token
-     * count must stay inside uint16. That is ~65k tokens, roughly 170x the old ~380-entry
-     * ceiling and far past any natural prose document (a 2000-word article is ~2000
-     * tokens), so it bounds the per-token work below without being a limit real content
-     * meets. Widening tf to uint32 would be an on-disk change for a case no corpus has. */
-    if (total_tok > PG_UINT16_MAX)
-        ereport(ERROR,
-                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-                 errmsg("bm25: document has too many tokens for the pending list"),
-                 errdetail("The document has %d tokens; the limit is %d, because a "
-                           "pending term entry stores its term frequency in 16 bits.",
-                           total_tok, PG_UINT16_MAX),
-                 errhint("%s", BM25_PENDING_TOO_LARGE_HINT)));
+     * What the ceiling bounds is memory and lock hold, not a field width. The arrays
+     * below are sized by total_tok, and every record of the document is written with the
+     * metapage held exclusively and uncancellably (PEND-19), so a maximal document is
+     * the longest such hold (ADR 0133 records the measured figures). It used to bound a
+     * width as well (H7/#47): e_tf was uint16, so 65,536 occurrences of one term wrapped
+     * to tf = 0 and an empty position blob, accepting a document its index could not
+     * find. That wrap is now excluded by type -- e_tf and the blob lengths are uint32 and
+     * Size, and what reaches the on-disk uint16s is a piece's tf and pos_bytes, which the
+     * page bounds (StaticAssert below) -- so raising the ceiling cannot reopen it. */
+    if (total_tok > BM25_DOC_TOKEN_LIMIT)
+        bm25_pending_doc_tokens_error(total_tok, false);
 
-    e_field  = palloc0(sizeof(uint16) * Max(total_tok, 1));
-    e_tf     = palloc0(sizeof(uint16) * Max(total_tok, 1));
+    e_tf     = palloc0(sizeof(uint32) * Max(total_tok, 1));
     e_tokidx = palloc(sizeof(int) * Max(total_tok, 1));
     e_fld    = palloc(sizeof(uint32) * Max(total_tok, 1));
-    e_pos      = palloc(sizeof(uint32 *) * Max(total_tok, 1));
-    e_poscap   = palloc(sizeof(int) * Max(total_tok, 1));
+    e_pos      = palloc(sizeof(BM25PendPos) * Max(total_tok, 1));
     e_posblob  = palloc(sizeof(uint8 *) * Max(total_tok, 1));
-    e_posbytes = palloc0(sizeof(uint16) * Max(total_tok, 1));
+    e_posbytes = palloc0(sizeof(Size) * Max(total_tok, 1));
 
     MemSet(&hctl, 0, sizeof(hctl));
     hctl.keysize   = sizeof(BM25PendKey);
@@ -806,27 +963,21 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
                 ent->idx            = ndistinct;
                 e_fld[ndistinct]    = f;
                 e_tokidx[ndistinct] = i;
-                e_field[ndistinct]  = (uint16) f;
                 e_tf[ndistinct]     = 1;
-                /* Start small and double. Pre-sizing every entry to this field's
+                /* Start inline and double. Pre-sizing every entry to this field's
                  * WHOLE token count made a document with D distinct terms among T
                  * tokens cost D*T*4 bytes -- 3.1 GB for a 200 KB value. Geometric
-                 * growth makes the total across all entries O(T). */
-                e_poscap[ndistinct] = 8;
-                e_pos[ndistinct]    = palloc(sizeof(uint32) * e_poscap[ndistinct]);
-                e_pos[ndistinct][0] = (uint32) toks[i].pos;
+                 * growth makes the total across all entries O(T); the inline start
+                 * means an entry of one or two occurrences, every entry of a
+                 * near-distinct document, allocates nothing for its list (#399). */
+                e_pos[ndistinct].inl[0] = (uint32) toks[i].pos;
                 ndistinct++;
             }
             else
             {
                 int     d = ent->idx;
 
-                if (e_tf[d] == e_poscap[d])
-                {
-                    e_poscap[d] *= 2;
-                    e_pos[d] = repalloc(e_pos[d], sizeof(uint32) * e_poscap[d]);
-                }
-                e_pos[d][e_tf[d]] = (uint32) toks[i].pos;
+                pend_pos_add(&e_pos[d], e_tf[d], (uint32) toks[i].pos);
                 e_tf[d]++;
             }
         }
@@ -837,77 +988,131 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
     /* Delta-varbyte-encode each entry's ascending position list into its posblob.
      * The analyzer emits tokens in position order per field, so e_pos[j] is already
      * ascending; the first delta is pos[0] itself (relative to 0), matching the
-     * seg-builder's frame codec. */
+     * seg-builder's frame codec. A whole entry's blob may exceed what one page holds (the
+     * split below deals with that), so its length is kept in a Size: the uint16 that
+     * reaches disk is a PIECE's, which the page bounds. */
+    /* One slab for every blob rather than a palloc per entry (#399): the entries' tf sum
+     * to total_tok, so total_tok worst-case encodings hold them all, and each entry's
+     * region is the size its own palloc used to be -- which the split below relies on
+     * when it re-encodes in place. */
+    blobslab = palloc((Size) Max(total_tok, 1) * BM25_VARBYTE_MAX_BYTES);
+    bloboff = 0;
     for (j = 0; j < ndistinct; j++)
     {
+        const uint32 *pos = pend_pos(&e_pos[j], e_tf[j]);
         uint32  prev = 0;
-        uint16  r;
+        uint32  r;
         uint8  *pp;
 
-        e_posblob[j] = palloc((Size) e_tf[j] * BM25_VARBYTE_MAX_BYTES);
+        e_posblob[j] = blobslab + bloboff;
+        bloboff += (Size) e_tf[j] * BM25_VARBYTE_MAX_BYTES;
         pp = e_posblob[j];
         for (r = 0; r < e_tf[j]; r++)
         {
-            pp += bm25_varbyte_encode(e_pos[j][r] - prev, pp);
-            prev = e_pos[j][r];
+            pp += bm25_varbyte_encode(pos[r] - prev, pp);
+            prev = pos[r];
         }
-
-        /* Check the narrowing rather than assuming it (PEND-13). e_posbytes is uint16
-         * and this cast is silent, so an overlong blob would wrap to a small length,
-         * the entry would be written with a byte count that does not describe it, and
-         * every later reader would stride by the wrong amount -- a desync produced at
-         * WRITE time, which no read-side trust boundary can catch.
-         *
-         * It is currently unreachable, but by a chain with EXACTLY ZERO margin: the
-         * token cap rejects a document above PG_UINT16_MAX tokens, so a field holds at
-         * most 65535, the deltas of an ascending sequence sum to at most 65534, and a
-         * varbyte run over them is at most 65535 bytes -- the largest value that fits,
-         * hit exactly when a single term occupies every token slot. Any future change
-         * to the cap, the codec, or the ascending precondition consumes margin that
-         * does not exist. Cheap enough to assert once per entry at insert time. */
-        if ((Size) (pp - e_posblob[j]) > PG_UINT16_MAX)
-            ereport(ERROR,
-                    (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-                     errmsg("bm25: position blob of %zu bytes exceeds the %u-byte "
-                            "pending-entry limit",
-                            (Size) (pp - e_posblob[j]), (unsigned) PG_UINT16_MAX)));
-
-        e_posbytes[j] = (uint16) (pp - e_posblob[j]);
+        e_posbytes[j] = (Size) (pp - e_posblob[j]);
     }
 
-    /* v7: the whole-document byte need is no longer computed or checked here. It used to
-     * gate the single-page write; the per-part write loop below now budgets each record
-     * against page capacity as it packs it, which is the same arithmetic applied per
-     * record instead of per document. Position blobs are included there, as they must be
-     * -- a document that fits by term bytes alone would overflow once its posblobs land.
+    /* v9: decide what each record writes, entry by entry, BEFORE any page is touched.
      *
-     * A document too large for one page is written as several
-     * same-tid parts (see the write loop below). What still cannot be split is a SINGLE
-     * entry: its term bytes and position blob are contiguous, so one entry plus a doc
-     * header has to fit one page. Check it here, before any page is touched, so an
-     * impossible document fails at the same point it always did rather than partway
-     * through a multi-part write. Reachable only with a huge position blob, i.e. one
-     * term repeated tens of thousands of times in a single field. */
+     * A document too large for one page is written as several same-tid parts (v7, see
+     * the write loop below). What v7 could not split was a single entry: its term bytes
+     * and position blob are contiguous, so one entry plus a doc header had to fit a page,
+     * and a field repeating one term past ~8,000 times was refused at INSERT although
+     * CREATE INDEX indexed it (ADR 0131). Such an entry is now cut into PIECES: each holds
+     * as many of the entry's positions as fit beside a doc header, re-encoded so its
+     * first value is absolute, which keeps every piece decodable by itself and keeps a
+     * piece's pos_bytes and tf inside their on-disk uint16s. Cutting greedily makes every
+     * piece but the last MAXIMAL -- the next position would not fit -- and that is what
+     * the placement rule and the "consecutive parts never share a page" argument rest on.
+     *
+     * Everything that can fail is here, outside the lock and the WAL windows: the
+     * palloc of each piece list, and the one refusal left, an entry that cannot hold even
+     * ONE position beside a header. That needs hdrspan + MAXALIGN(8 + termlen + 5) past a
+     * page, i.e. a page under ~4 KB with many fields and a long term; at the default
+     * BLCKSZ no document reaches it. */
+    StaticAssertStmt(PENDING_PAGE_CAPACITY <= PG_UINT16_MAX,
+                     "a pending piece's pos_bytes must fit its uint16");
+    entmax = PENDING_PAGE_CAPACITY - hdrspan;
+    cappieces = Max(ndistinct, 1);
+    pieces = palloc(sizeof(BM25PendPiece) * cappieces);
+    for (j = 0; j < ndistinct; j++)
     {
-        Size    hdrneed = hdrspan;
+        int     tl = toks_by_field[e_fld[j]][e_tokidx[j]].len;
+        const uint32 *epos = pend_pos(&e_pos[j], e_tf[j]);
+        uint8  *pp;
+        uint32  r;
 
-        for (j = 0; j < ndistinct; j++)
+        if (MAXALIGN(sizeof(BM25PendingTermEntry) + tl + e_posbytes[j]) <= entmax)
         {
-            Size esz = MAXALIGN(sizeof(BM25PendingTermEntry) +
-                                toks_by_field[e_fld[j]][e_tokidx[j]].len +
-                                e_posbytes[j]);
+            if (npieces == cappieces)
+            {
+                cappieces *= 2;
+                pieces = repalloc(pieces, sizeof(BM25PendPiece) * cappieces);
+            }
+            pieces[npieces].ent = j;
+            pieces[npieces].blob = e_posblob[j];
+            /* A whole entry that fits beside a header holds fewer positions than a page
+             * has bytes (each takes at least one), so both narrowings are exact. */
+            Assert(e_tf[j] <= PG_UINT16_MAX);   /* checked: the fit test above */
+            pieces[npieces].pos_bytes = (uint16) e_posbytes[j];
+            pieces[npieces].tf = (uint16) e_tf[j];
+            pieces[npieces].cont = false;
+            pieces[npieces].more = false;
+            npieces++;
+            continue;
+        }
 
-            if (hdrneed + esz > PENDING_PAGE_CAPACITY)
+        /* Re-encode into the entry's own blob buffer, which is large enough: a piece
+         * restarts its deltas at an absolute value, and no value takes more than
+         * BM25_VARBYTE_MAX_BYTES, the per-position size the buffer was allocated at. The
+         * whole-entry encoding there is not needed any more once this is done. */
+        has_split = true;
+        pp = e_posblob[j];
+        r = 0;
+        while (r < e_tf[j])
+        {
+            uint8  *start = pp;
+            uint32  prev = 0;
+            uint32  r0 = r;
+
+            for (; r < e_tf[j]; r++)
+            {
+                uint8   enc[BM25_VARBYTE_MAX_BYTES];
+                int     n = bm25_varbyte_encode(epos[r] - prev, enc);
+
+                if (MAXALIGN(sizeof(BM25PendingTermEntry) + tl + (pp - start) + n) > entmax)
+                    break;
+                memcpy(pp, enc, n);
+                pp += n;
+                prev = epos[r];
+            }
+            if (r == r0)
                 ereport(ERROR,
                         (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                          errmsg("bm25: pending term entry too large for a page"),
-                         errdetail("One (field, term) entry needs %zu bytes (term %d "
-                                   "bytes, %d positions in %d bytes) and a document "
-                                   "header needs %zu; a page holds %zu.",
-                                   esz, toks_by_field[e_fld[j]][e_tokidx[j]].len,
-                                   (int) e_tf[j], (int) e_posbytes[j], hdrneed,
-                                   (Size) PENDING_PAGE_CAPACITY),
+                         errdetail("A term of %d bytes with one position needs %zu bytes "
+                                   "beside a document header of %zu; a page holds %zu.",
+                                   tl,
+                                   (Size) MAXALIGN(sizeof(BM25PendingTermEntry) + tl +
+                                                   BM25_VARBYTE_MAX_BYTES),
+                                   hdrspan, (Size) PENDING_PAGE_CAPACITY),
                          errhint("%s", BM25_PENDING_TOO_LARGE_HINT)));
+
+            if (npieces == cappieces)
+            {
+                cappieces *= 2;
+                pieces = repalloc(pieces, sizeof(BM25PendPiece) * cappieces);
+            }
+            pieces[npieces].ent = j;
+            pieces[npieces].blob = start;
+            pieces[npieces].pos_bytes = (uint16) (pp - start);
+            pieces[npieces].tf = (uint16) (r - r0);
+            pieces[npieces].cont = (r0 > 0);
+            pieces[npieces].more = (r < e_tf[j]);
+            npieces++;
         }
     }
 
@@ -972,37 +1177,66 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
      * accumulating consecutive same-tid parts.
      *
      * ATOMICITY comes from the transaction, not from the WAL. Each part is its own
-     * GenericXLog record (staying inside the 4-buffer cap), so a crash between parts
-     * leaves a partial document on the chain -- and Generic WAL page writes survive abort,
-     * so it stays there. That is already a state this design tolerates: the inserting
-     * transaction did not commit, so the tid is invisible, and the partial postings are
-     * exactly the aborted-insert orphans the pending list already carries until a seal
-     * tombstones them. A partially-written document is therefore indistinguishable from a
-     * fully-written one whose insert rolled back. (This is why the ADR's earlier
-     * build-as-orphans-then-link scheme was unnecessary.) */
+     * GenericXLog record (staying inside the 4-buffer cap), so a crash between parts, or
+     * an ERROR between them (a failed page allocation or GenericXLogStart, a bad old tail,
+     * under a savepoint as readily as not), leaves a partial document on the chain -- and
+     * Generic WAL page writes survive abort, so it stays there. Its tid belongs to an
+     * insert that did not commit, so the heap recheck already hides it from every walker
+     * that emits TIDs. It is NOT indistinguishable from a fully-written document whose
+     * insert rolled back, as this comment used to say: since v8 each record carries the
+     * whole document's stored lengths, so counting or sealing the fragment would charge
+     * lengths its tokens do not have. So every record but a document's last carries
+     * BM25_PENDING_DOC_MORE, and a document whose next record never arrived is detected
+     * and dropped by the drain and the statistics walkers (bm25_pending_doc_track_next,
+     * ADR 0132). Preventing the fragment is not attempted: an abort path cannot write WAL,
+     * and the pages cannot be reserved before the metapage lock (PEND-19 below). (The
+     * ADR's earlier build-as-orphans-then-link scheme stays unnecessary for the same
+     * reason it was dropped: it reopened the orphan window #300 closed.) */
     part = 0;
-    j = 0;
-    while (j < ndistinct || part == 0)      /* always emit at least one record */
+    ip = 0;
+    while (ip < npieces || part == 0)        /* always emit at least one record */
     {
         Size    runneed = hdrspan;
-        int     jstart = j;
+        int     istart = ip;
         Buffer  oldtailbuf = InvalidBuffer;  /* the tail a new page is linked from */
         bool    newtail = false;             /* this part allocated its page */
         uint32  new_epoch = 0;               /* #291 epoch stamped on that page */
 
-        /* Greedily take entries while they fit this record's page. The
-         * one-entry-per-page check above guarantees progress, so this cannot spin. */
-        while (j < ndistinct)
+        /* Test lever (sql/160, ADR 0132): stop the append before record N + 1, as a failed
+         * allocation or GenericXLogStart would, with N records of this document durable.
+         * Here, before the take, the allocation and any WAL window, so the ERROR unwinds
+         * like the real ones: the abort releases the buffer locks and the seal ShareLock,
+         * and nothing is half-written. */
+        if (bm25_debug_fail_append_part > 0 && part == bm25_debug_fail_append_part)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("bm25: pending append stopped before record %d of its document "
+                            "by bm25_native.debug_fail_append_part", part + 1)));
+
+        /* Greedily take entries while they fit this record's page, under the v9
+         * placement rule: a piece with more to follow is alone in its record (it is
+         * maximal, so nothing else would fit anyway, but the rule is enforced rather than
+         * left to the arithmetic), and a continuation piece is first in its record, which
+         * holds because the record before it closed after its predecessor. Every item fits
+         * beside a header (the split above guarantees it), so this cannot spin. */
+        while (ip < npieces)
         {
             Size esz = MAXALIGN(sizeof(BM25PendingTermEntry) +
-                                toks_by_field[e_fld[j]][e_tokidx[j]].len +
-                                e_posbytes[j]);
+                                toks_by_field[e_fld[pieces[ip].ent]][e_tokidx[pieces[ip].ent]].len +
+                                pieces[ip].pos_bytes);
 
+            if (pieces[ip].more && ip > istart)
+                break;
             if (runneed + esz > PENDING_PAGE_CAPACITY)
                 break;
             runneed += esz;
-            j++;
+            ip++;
+            if (pieces[ip - 1].more)
+                break;
         }
+        Assert(ip > istart || npieces == 0);     /* invariant: every item fits a record */
+        /* A continuation piece always follows its predecessor, so it is never part 0. */
+        Assert(istart == ip || !pieces[istart].cont || part > 0);    /* invariant */
 
         /* No block-0 test here: meta came through bm25_meta_read_locked, whose
          * bm25_meta_validate refuses a pending_tail of 0 (issue #302.A). That matters
@@ -1158,6 +1392,12 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
         state = GenericXLogStart(index);
     }
     Assert(runneed <= PENDING_PAGE_CAPACITY);   /* checked: the greedy take above */
+    /* Two consecutive parts of one document never share a page: each part after the
+     * first opens with an item that did not fit beside the previous part's (a v7 break),
+     * or with the piece after a maximal one, which by maximality is larger than the room
+     * that piece left. The drain and ADR 0069's stranded-part argument both read the
+     * chain on that assumption, so v9's pieces must keep it. */
+    Assert(part == 0 || newtail);   /* invariant: the take above and piece maximality */
 
     /* Metapage registered FIRST: generic_redo locks the blocks EXCLUSIVE in
      * registration order, so this order is the standby's lock order and must
@@ -1190,7 +1430,7 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
     memset(&hdr, 0, sizeof(hdr));
     hdr.tid = *tid;
     hdr.nfieldlens = (uint16) field_count;
-    hdr.ndocterms = (uint32) (j - jstart);
+    hdr.ndocterms = (uint32) (ip - istart);
     /* Every part carries the WHOLE document's length. The drain takes it from the
      * first part (the one that registers the docid) and ignores it on continuations,
      * so a part's own entry count and the doc's length stay independent. */
@@ -1200,6 +1440,18 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
      * self-describing, so a walker that meets a stranded continuation (ADR 0069) still
      * strides it correctly. */
     hdr.flags = BM25_PENDING_DOC_FIELDLENS | ((part > 0) ? BM25_PENDING_DOC_CONT : 0);
+    /* v9: this record's first entry continues the previous record's last one. Always
+     * with DOC_CONT (a continuation is never part 0, asserted above), which is what lets
+     * a reader that sees TERM_CONT without DOC_CONT call the header corrupt. */
+    if (ip > istart && pieces[istart].cont)
+        hdr.flags |= BM25_PENDING_DOC_TERM_CONT | BM25_PENDING_DOC_CONT;
+    /* v9: another record of this document follows, decided now that the take has run.
+     * The last record lacks it, so a single-record document never carries it and keeps
+     * v8's bytes. It is what lets a reader recognise a document whose append stopped
+     * between two records and drop it (ADR 0132); it raises no floor, because a reader
+     * that ignores it reads exactly what it read before. */
+    if (ip < npieces)
+        hdr.flags |= BM25_PENDING_DOC_MORE;
     /* M5 key_field: carry the row's key so the next seal writes it into a KEYMAP. The
      * memset above already zeroed key_type/key[]; for a NULL key VALUE those zero
      * bytes stay (key_type below is still this index's real type), and the drain
@@ -1216,24 +1468,31 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
     memcpy(dst, &hdr, sizeof(hdr));
     memcpy(dst + sizeof(hdr), fieldlen, sizeof(uint32) * field_count);
     dst += hdrspan;
-    for (j2 = jstart; j2 < j; j2++)
+    for (i2 = istart; i2 < ip; i2++)
     {
         BM25PendingTermEntry te;
-        BM25Token *tk = &toks_by_field[e_fld[j2]][e_tokidx[j2]];
+        BM25PendPiece *pc = &pieces[i2];
+        BM25Token *tk = &toks_by_field[e_fld[pc->ent]][e_tokidx[pc->ent]];
         int tl = tk->len;
+        Size esz = MAXALIGN(sizeof(BM25PendingTermEntry) + tl + pc->pos_bytes);
+
         /* WAL determinism: zero the whole entry (incl. any struct padding around
-         * field_id/pos_bytes) before fill so the on-page bytes are deterministic. */
+         * field_id/pos_bytes) before fill, and the MAXALIGN slack after its blob, so no
+         * byte below pd_lower depends on what the page held before. (Bytes above
+         * pd_lower are zero on every page this AM inits, so this writes no WAL delta;
+         * it states the property instead of relying on that.) */
         memset(&te, 0, sizeof(te));
+        MemSet(dst, 0, esz);
         te.termlen = (uint16) tl;
-        te.tf = e_tf[j2];
-        te.field_id = e_field[j2];
-        te.pos_bytes = e_posbytes[j2];
+        te.tf = pc->tf;
+        te.field_id = (uint16) e_fld[pc->ent];
+        te.pos_bytes = pc->pos_bytes;
         memcpy(dst, &te, sizeof(te));
         memcpy(dst + sizeof(te), tk->ptr, tl);
         /* Position blob follows the term bytes; the drain reads it back at
          * the same [sizeof(te) + termlen] offset. */
-        memcpy(dst + sizeof(te) + tl, e_posblob[j2], e_posbytes[j2]);
-        dst += MAXALIGN(sizeof(BM25PendingTermEntry) + tl + e_posbytes[j2]);
+        memcpy(dst + sizeof(te) + tl, pc->blob, pc->pos_bytes);
+        dst += esz;
     }
     ((PageHeader) tailpage)->pd_lower = dst - (char *) tailpage;
 
@@ -1261,6 +1520,18 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
 
         if (part > 0)
             floor_needed = Max(floor_needed, BM25_MIN_READ_PENDING_SPAN);
+        /* v9: on EVERY record of a document holding a split entry, part 0 included, so
+         * the floor is durable before the first piece is visible; a document without
+         * one never raises it, which keeps v9 inserts readable by a v8 binary until a
+         * split actually happens (ADR 0131). */
+        if (has_split)
+            floor_needed = Max(floor_needed, BM25_MIN_READ_PENDING_TERM_SPAN);
+        /* v10: likewise on every record of a document over the v9 ceiling. Its positions
+         * may pass 65,535, which a v9 drain refuses as corrupt (ADR 0133). Decided by the
+         * token count, which bounds every position from above, so the floor is raised
+         * whenever a position could need it, not only when one does. */
+        if (total_tok > PG_UINT16_MAX)
+            floor_needed = Max(floor_needed, BM25_MIN_READ_PENDING_WIDE_DOC);
         if (m->min_read_version < floor_needed)
             m->min_read_version = floor_needed;
     }
@@ -1284,17 +1555,16 @@ bm25_pending_append_multi(Relation index, Relation heaprel, ItemPointer tid,
     UnlockPage(index, BM25_METAPAGE_BLKNO, ShareLock);
 
     for (j = 0; j < ndistinct; j++)
-    {
-        pfree(e_pos[j]);
-        pfree(e_posblob[j]);
-    }
-    pfree(e_field);
+        if (e_tf[j] > BM25_PEND_INLINE_POS)
+            pfree(e_pos[j].heap);
+    pfree(blobslab);
     pfree(e_tf);
     pfree(e_tokidx);
     pfree(e_fld);
     pfree(e_pos);
     pfree(e_posblob);
     pfree(e_posbytes);
+    pfree(pieces);
 }
 
 /* Single-field convenience: append `toks` under field 0. Every single-field caller
@@ -1683,6 +1953,22 @@ bm25_pending_iter_next(BM25PendingIter *it)
                  errdetail("A pending record's doclen array holds 1..%d entries.",
                            BM25_MAX_FIELDS)));
 
+    /* v9: a record that continues a term entry is a document continuation and holds
+     * that entry's next piece, so TERM_CONT without DOC_CONT, or with no entries, is not
+     * something the append writes. Refused here, at the one gateway, so a walker that
+     * does not care about pieces (the collector, VACUUM) still never strides past a
+     * header that contradicts itself. A pre-v9 record cannot carry the bit: every append
+     * since v7 has zeroed the flags before setting them. */
+    if ((dh->flags & BM25_PENDING_DOC_TERM_CONT) != 0 &&
+        ((dh->flags & BM25_PENDING_DOC_CONT) == 0 || dh->ndocterms == 0))
+        ereport(ERROR,
+                (errcode(ERRCODE_INDEX_CORRUPTED),
+                 errmsg("bm25: pending doc header with flags 0x%x and %u entries "
+                        "cannot continue a term entry",
+                        (unsigned) dh->flags, (uint32) dh->ndocterms),
+                 errdetail("A record continuing a term entry is also a document "
+                           "continuation and holds at least one entry.")));
+
     /* The header REGION (header + doclen array) is wider than the fixed struct the
      * check above bounded, and it is the next thing used as a stride. */
     if (it->cur_ptr + bm25_pending_doc_entries_off(dh) > it->end_ptr)
@@ -1707,6 +1993,108 @@ void
 bm25_pending_iter_end(BM25PendingIter *it)
 {
     (void) it;          /* no resources held; present for symmetry/future use */
+}
+
+/* ---- BM25PendingDocTrack: which records make up a document (ADR 0132) ----
+ * See bm25.h for the open / closed / abandoned rule. It lives here, beside the iterator,
+ * because it is the per-document half of the same contract: the iterator defines a
+ * RECORD, this defines a DOCUMENT, and the drain plus five statistics walkers would
+ * otherwise each carry a copy of it, as they once each carried a copy of the stranded-
+ * continuation test.
+ *
+ * Why dropping an abandoned document is right. A committed document's records are
+ * consecutive and all present: the append holds the metapage buffer EXCLUSIVE and the
+ * seal ShareLock across every record. So a marker-carrying document whose next record is
+ * not its next part had its append stopped (an ERROR or a crash inside aminsert, so the
+ * inserting transaction or subtransaction aborted and its heap tuple is dead), had a later
+ * part invalidated (in production only bm25_pending_mark_dead does that, for a TID judged
+ * dead), or sits on a corrupt chain. None of those may be indexed. The drain holds the
+ * seal lock exclusively and never sees an append in flight; a query walker or a standby
+ * can, and dropping a row that has not committed is right there too.
+ *
+ * A continuation that follows a record of its own tid WITHOUT the bit is pre-marker
+ * (written before ADR 0132) and is never abandoned, whatever follows it: nothing written
+ * before the marker existed can be dropped by this rule. An invalidated record leaves a
+ * closed document current, so a later pre-marker continuation still attaches to it as it
+ * always did.
+ *
+ * Abandoned is final, and `dropped` holds only the LAST abandoned tid. That is enough for
+ * what can follow a fragment: a continuation of it is stranded anyway (it is not the
+ * current document's), and a head record repeating its tid needs the heap tuple's slot
+ * reused, which VACUUM's pending sweep precedes by invalidating the fragment. */
+void
+bm25_pending_doc_track_init(BM25PendingDocTrack *t)
+{
+    t->current = false;
+    t->open = false;
+    t->have_dropped = false;
+    ItemPointerSetInvalid(&t->tid);
+    ItemPointerSetInvalid(&t->dropped);
+}
+
+BM25PendingDocStep
+bm25_pending_doc_track_next(BM25PendingDocTrack *t, const BM25PendingDocHeader *dh,
+                            bool *abandoned, bool *closes)
+{
+    /* A copy: the ItemPointer macros take a non-const pointer and dh points into a page. */
+    ItemPointerData tid = dh->tid;
+    bool    valid = ItemPointerIsValid(&tid);
+    bool    cont = (dh->flags & BM25_PENDING_DOC_CONT) != 0;
+    bool    more = (dh->flags & BM25_PENDING_DOC_MORE) != 0;
+    bool    next_part = t->current && valid && cont &&
+                        ItemPointerEquals(&t->tid, &tid);
+
+    *abandoned = false;
+    *closes = false;
+
+    if (t->current && t->open && !next_part)
+    {
+        *abandoned = true;
+        t->have_dropped = true;
+        t->dropped = t->tid;
+        t->current = false;
+        t->open = false;
+    }
+
+    if (!valid)
+        return BM25_PENDING_STEP_SKIP;      /* invalidated by a VACUUM sweep */
+    if (t->have_dropped && ItemPointerEquals(&t->dropped, &tid))
+        return BM25_PENDING_STEP_SKIP;      /* a record of an abandoned document */
+
+    if (!cont)
+    {
+        t->current = true;
+        t->tid = tid;
+        t->open = more;
+        *closes = !more;
+        return BM25_PENDING_STEP_HEAD;
+    }
+
+    if (!next_part)
+        return BM25_PENDING_STEP_SKIP;      /* stranded continuation (ADR 0069) */
+
+    /* Only an open document moves: a closed one is pre-marker, and stays closed. */
+    if (t->open)
+    {
+        t->open = more;
+        *closes = !more;
+    }
+    return BM25_PENDING_STEP_PART;
+}
+
+bool
+bm25_pending_doc_track_end(BM25PendingDocTrack *t)
+{
+    bool    abandoned = t->current && t->open;
+
+    if (abandoned)
+    {
+        t->have_dropped = true;
+        t->dropped = t->tid;
+    }
+    t->current = false;
+    t->open = false;
+    return abandoned;
 }
 
 /* Cheap pre-scan (no WAL window): does this pending page hold any live entry whose
@@ -2040,6 +2428,7 @@ bm25_pending_drain(Relation index, Relation heaprel, Size budget,
     BlockNumber         nblocks = RelationGetNumberOfBlocks(index);
     uint64              visited = 0;
     DrainDoc            doc;    /* v7: buffers a document's consecutive same-tid parts */
+    BM25PendingDocTrack track;  /* v9: which records make up a document (ADR 0132) */
     PGAlignedBlock      copy;   /* the page being decoded; see the copy below */
     uint8               store_pos[BM25_MAX_FIELDS];
     uint8               km_type = BM25_KEY_NONE;   /* carried across chunks */
@@ -2086,6 +2475,7 @@ bm25_pending_drain(Relation index, Relation heaprel, Size budget,
     a = bm25_drain_accum_new(field_count, store_pos, km_type, km_size);
 
     drain_doc_init(&doc, field_count);
+    bm25_pending_doc_track_init(&track);
     blk = meta.pending_head;
     /* Same corruption backstop as bm25_pending_mark_dead above. */
     while (blk != InvalidBlockNumber && blk < nblocks)
@@ -2166,9 +2556,13 @@ bm25_pending_drain(Relation index, Relation heaprel, Size budget,
          * THE BUDGET IS NOT THE WHOLE PEAK, either. DrainDoc buffers a document's
          * parts in its OWN context -- which is what makes the accumulator swap above
          * safe -- so those bytes are invisible to bm25_accum_over_budget. Bounded,
-         * not unbounded: a document is capped at 65535 tokens on both ingest paths
-         * (ADR 0079), so the true ceiling here is budget + accumulator baseline +
-         * one document's expanded tokens, the same shape the build path has.
+         * not unbounded: a document is capped at BM25_DOC_TOKEN_LIMIT tokens on both
+         * ingest paths (ADRs 0079, 0133), so the true ceiling here is budget +
+         * accumulator baseline + one document: its buffered tokens here, plus what it
+         * adds to the accumulator when it is flushed, which no cut can split (a document
+         * in two chunks is scored twice). The same shape the build path has. The
+         * per-document term is what the README's sizing rule quantifies; #399 halved it
+         * by starting each new term's postings and positions at one slot and inline.
          */
         if (bm25_accum_over_budget(a, budget))
         {
@@ -2202,6 +2596,18 @@ bm25_pending_drain(Relation index, Relation heaprel, Size budget,
         while (bm25_pending_iter_next(&it))
         {
             BM25PendingDocHeader *dh = it.cur;
+            bool        abandoned;
+            bool        closes;
+            BM25PendingDocStep step;
+
+            /* Every record goes to the document tracker first, an invalidated one included:
+             * a record that is not the next part of an OPEN document abandons it, and an
+             * abandoned document is a fragment of an append that stopped between two records
+             * (ADR 0132). It is discarded here, never flushed, so it gets no docid, key,
+             * tokens or statistics, and its pages are recycled with the drained chain. */
+            step = bm25_pending_doc_track_next(&track, dh, &abandoned, &closes);
+            if (abandoned)
+                drain_doc_discard(&doc);
 
             /* Skip slots a VACUUM sweep invalidated (bm25_pending_mark_dead). It
              * invalidates by TID equality, so every part of a multi-part document is
@@ -2276,17 +2682,12 @@ bm25_pending_drain(Relation index, Relation heaprel, Size budget,
                 km_size = dh->key_size;
             }
 
-            if ((dh->flags & BM25_PENDING_DOC_CONT) == 0)
+            if (step == BM25_PENDING_STEP_SKIP)
             {
-                /* A new document starts here, so whatever was buffered is complete. */
-                drain_doc_flush(&doc, a, field_count);
-                drain_doc_begin(&doc, dh);
-            }
-            else if (!doc.active ||
-                     !ItemPointerEquals(&doc.tid, &dh->tid))
-            {
-                /* A continuation with nothing to continue. Drop the fragment; a seal
-                 * must not be the thing that fails.
+                /* A continuation with nothing to continue (or a later record of a document
+                 * already abandoned, which is the same state reached from the other end of
+                 * the document, ADR 0132). Drop the fragment; a seal must not be the thing
+                 * that fails.
                  *
                  * This used to carry Assert(false) on the belief that only corruption
                  * could produce the state. It is reachable from an ORDINARY cancelled
@@ -2331,6 +2732,14 @@ bm25_pending_drain(Relation index, Relation heaprel, Size budget,
                  * on this walk. */
                 continue;
             }
+            if (step == BM25_PENDING_STEP_HEAD)
+            {
+                /* A new document starts here. Whatever was buffered is complete: an open
+                 * document cannot survive to this point, because this record abandoned it
+                 * above. */
+                drain_doc_flush(&doc, a, field_count);
+                drain_doc_begin(&doc, dh);
+            }
 
             drain_doc_add_part(&doc, dh, field_count, it.end_ptr);
         }
@@ -2353,7 +2762,11 @@ bm25_pending_drain(Relation index, Relation heaprel, Size budget,
                 (errcode(ERRCODE_INDEX_CORRUPTED),
                  errmsg("bm25: pending-list chain exceeds the relation's extent at block %u",
                         blk)));
-    drain_doc_flush(&doc, a, field_count);      /* last document on the chain */
+    /* The last document on the chain: flushed if it closed, dropped if its last record
+     * carried BM25_PENDING_DOC_MORE, i.e. its append stopped there. */
+    if (bm25_pending_doc_track_end(&track))
+        drain_doc_discard(&doc);
+    drain_doc_flush(&doc, a, field_count);
     drain_doc_fini(&doc);
     bm25_drain_flush_chunk(index, heaprel, a, &ents, &nent, &capent);
     bm25_accum_free(a);

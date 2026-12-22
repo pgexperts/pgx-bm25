@@ -1,0 +1,15 @@
+-- 158_cjk_variation_selectors: tokenizer = 'cjk' drops a variation selector that follows a
+-- CJK character or a separator (#375, BM25_CJK_REVISION 2, ADR 0130).
+--
+-- A selector (U+FE00-U+FE0F, and U+E0100-U+E01EF for ideographs) picks a glyph for the
+-- character before it. As a unit of its own it ended the CJK run, so a name written with one
+-- never formed its bigram, and the selector was stored as a junk term. Now it belongs to the
+-- character before it: it reaches no term, query and text match with or without it, and the
+-- snippet, which shows original text, keeps it. After a word character (letters, most emoji)
+-- it stays in the word, as under 'standard'.
+--
+-- Selectors are invisible, so data and output spell them {V} and {v} (raw() and vis()
+-- below). This header stays 7-bit so the skip below works under any client encoding.
+SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
+\if :skip_test
+\quit

@@ -142,7 +142,9 @@ struct BM25Query
  *   - a wildcard pattern with no '*', a literal prefix shorter than
  *     bm25_wildcard_min_prefix, or more '*'s than bm25_wildcard_max_stars --
  *     checked HERE (parse time) so the guard is path-independent (fires
- *     identically on @@@ and &@@). bm25_wildcard_max_pattern_length is applied
+ *     identically on @@@ and &@@). Judged on the folded pattern when cfg names
+ *     the 'cjk' tokenizer, on the raw bytes otherwise (#377).
+ *     bm25_wildcard_max_pattern_length is applied
  *     here TOO, but only as a RAW-byte approximation: the matcher runs on the
  *     case-FOLDED pattern, and the authoritative re-check lives in
  *     bm25_dict_expand_wildcard, where the fold has happened (QRY-06). The
@@ -189,12 +191,15 @@ struct BM25Query
  * "field" is still type-checked but never resolved, so "unknown search field"
  * cannot fire and every leaf gets BM25_FIELD_ALL. Index callers always pass a
  * real array (possibly with field_count 0), never NULL.
+ * cfg is the index's analyzer config, read only for the wildcard checks above;
+ * NULL exactly when fields is, because without an index there is no tokenizer.
  * Allocates the WHOLE tree (nodes, text, arrays) in cxt -- switches
  * CurrentMemoryContext there for the duration of the parse and switches back
  * before returning (or not at all, on the ERROR paths above; PostgreSQL's
  * normal error unwind resets CurrentMemoryContext for the caller). */
-extern BM25Query *bm25_query_parse(Jsonb *jb, const BM25FieldConfig *fields,
-                                   uint32 field_count, MemoryContext cxt);
+extern BM25Query *bm25_query_parse(Jsonb *jb, const BM25AnalyzerConfig *cfg,
+                                   const BM25FieldConfig *fields, uint32 field_count,
+                                   MemoryContext cxt);
 
 /* Flatten to the leaf array in a single DFS, assigning each leaf->leaf_bit
  * from ONE 0.. counter over ALL leaves (positive AND must_not), folding
@@ -211,7 +216,8 @@ extern int bm25_query_flatten(BM25Query *root, BM25Query **leaves, int max);
 
 /* Parse + flatten jb with no index (fields == NULL above) and discard the
  * result: raises exactly the errors those two raise that do not depend on an
- * index's field config, and returns normally otherwise. Used by the &@@ jsonb
+ * index's field config or tokenizer (wildcard patterns are judged on their raw
+ * bytes), and returns normally otherwise. Used by the &@@ jsonb
  * projection when no scored scan ranked its query (#245). */
 extern void bm25_query_validate(Jsonb *jb);
 

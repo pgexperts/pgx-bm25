@@ -7,7 +7,7 @@ CREATE INDEX fmt_bm25 ON fmt USING bm25_native (body);
 SELECT format_version FROM bm25_stats('fmt_bm25');   -- expect this build's version
  format_version 
 ----------------
-              8
+             10
 (1 row)
 
 -- Negotiation baseline (v6 onward): min_read_version floor and the informational
@@ -37,7 +37,7 @@ CREATE INDEX fv5_bm25 ON fv5 USING bm25_native (body);
 SELECT (bm25_stats('fv5_bm25')).format_version AS version;
  version 
 ---------
-       8
+      10
 (1 row)
 
 -- Forge a v4 metapage (below BM25_OLDEST_READABLE); scans must demand REINDEX.

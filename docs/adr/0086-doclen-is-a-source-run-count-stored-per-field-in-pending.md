@@ -208,3 +208,17 @@ corpus both stay green across a seal at the new revision, where before the flip 
 the former did. `sql/65`'s commentary now reports 5 distinct lexemes for
 `footballklubber` (within-run dedup, ADR 0087) against a doclen of 1 (one run), rather
 than the pre-flip 6 and 6.
+
+## Addendum (2026-12-21)
+
+The `drain_doc_flush` assertion recorded above (stored and derived lengths agree per doc and
+field) was documented, here and in the source comment, as checking something no user could
+reach. An append interrupted between two records reaches it: every record carries the whole
+document's lengths, so a fragment's stored lengths exceed what its positions derive, and an
+assert build trapped in the seal. The pending statistics also charged those lengths, so
+avgdl moved at the seal.
+
+ADR 0132 keeps the score identity this record depends on by not counting an incomplete
+document on either side: the drain does not seal it and the statistics walkers do not count
+it. The assertion stays, evaluated for documents that close, where a mismatch is still a
+coding error. No decision here changes.

@@ -162,3 +162,40 @@ touches the reasoning above at three points.
   because it remains the correct answer to "what does a continuation record require".
 
 The "no TAP coverage for a spanning document" follow-up above is still open.
+
+## Addendum (2026-12-21)
+
+Format v9 (ADR 0131) removes limit 2 above. An entry too large for a page is cut into
+same-term PIECES, each a self-contained entry whose position blob restarts at an absolute
+position, placed in the same consecutive same-TID records this record introduced.
+
+- **"Each entry appears exactly once" no longer holds.** Each PIECE appears once; one
+  `(field, term)` may have several, all in consecutive parts of one document. A record whose
+  first entry continues the previous record's last entry is flagged
+  `BM25_PENDING_DOC_TERM_CONT`, and the drain checks the term and the position order across
+  that boundary.
+- **The consequence list's per-DOCUMENT walkers.** `bm25_pending_score_term` now sums `tf`
+  across pieces (the `match_tf` half the 2026-08-24 addendum left live); `pending_df`'s
+  per-document dedup is reached for the first time.
+- **"Two consecutive parts never share a page" still holds**, because every piece but the
+  last is maximal and a piece with more to follow is alone in its record.
+- **The floor.** A document with a split entry raises the floor to 9, by `Max()`, in the
+  same WAL record as its first part.
+
+The core decision, consecutive records over an overflow chain, stands, and the overflow
+chain stays rejected. Limit 1, the 65,535-token document ceiling, is unchanged.
+
+## Addendum (2026-12-21, end marker)
+
+The atomicity paragraph above ("a partially-written document is indistinguishable from a
+fully-written one whose insert rolled back") held under v7 and stopped holding under v8
+(ADR 0086), which stores the whole document's per-field lengths in every record: a fragment
+then carries lengths for tokens that are not on disk, so the pending statistics counted a
+document the seal would not reproduce and an assert build trapped in the drain. ADR 0132
+replaces the premise with an end marker. Every record but a document's last carries
+`BM25_PENDING_DOC_MORE`, and a document whose next record is not its next part is
+abandoned: the drain does not seal it and the statistics walkers do not count it.
+
+The decision stands: no orphan-then-link scheme, and the append is still not atomic across
+its records. What changed is that a fragment is detected and dropped rather than assumed
+harmless.

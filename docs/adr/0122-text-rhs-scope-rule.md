@@ -68,3 +68,14 @@ Landed in PR #336 (#306).
 - Pinned by `sql/145_text_rhs_micro_parser`, which runs each case on both the index and the
   filter path; the README documents the text syntax.
 - The ADR 0004 and ADR 0005 addenda of this date restate the #298 invariant.
+
+## Addendum (2026-12-17)
+
+The title's "off-index refuses or agrees, never silently differs" is scoped to the text-RHS
+scope rule this record decides: a scope-shaped right-hand side is refused off the index,
+never silently read differently. It is not a promise about every way the filter path can
+differ from the index path. ADR 0129 (R30/D10) accepts one more silent divergence: on a
+`tokenizer = 'cjk'` index, `bm25_match(text, text)` as a filter compares text under the
+standard tokenizer, so its rows can be a subset of the index path's. That is a deliberate,
+accepted decision; the addendum of 2026-12-17 to ADR 0078 records the reasoning, and
+`sql/153_cjk_match` pins it.

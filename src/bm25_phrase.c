@@ -56,9 +56,9 @@
  * positions across the slots -- is NOT small. It is the sum of the slots' per-(doc,
  * field) TERM FREQUENCIES, straight from user data: one long document with a term
  * repeated thousands of times produces a list of thousands. Both ingest paths cap a
- * document at PG_UINT16_MAX tokens (#158 / docs/adr/0079 -- ambuild used to have no
- * such cap), so ONE slot's list holds at most 65535 entries and the merged stream at
- * most nslots * 65535. The comment that used to sit here ("m is tiny", "tiny inputs
+ * document at BM25_DOC_TOKEN_LIMIT (1,048,575) tokens (#158 / docs/adr/0079, 0133 --
+ * ambuild used to have no such cap), so ONE slot's list holds at most that many entries
+ * and the merged stream at most nslots times that. The comment that used to sit here ("m is tiny", "tiny inputs
  * ... not asymptotics") was wrong, and it was the justification for an insertion sort
  * on input that is the worst case for one: a concatenation of per-group ASCENDING
  * runs, so two slots of n occurrences each interleave into ~n^2/4 swaps.
@@ -417,18 +417,20 @@ counting_sweep(const Tagged *merged, uint32 m, int ngroups, const int *required,
  * BM25_PHRASE_MAX_TERMS = 64 by BOTH phrase entry points before anything is stashed
  * (bm25_scan_rank.c raises ERRCODE_PROGRAM_LIMIT_EXCEEDED past it), so G, N <= 64 comes from
  * an explicit QUERY cap and not from the analyzer. D = distinct positions in one
- * (doc, field) <= 65535, because a position is a per-(doc,field) token ordinal and a
- * document is capped at PG_UINT16_MAX tokens on BOTH ingest paths (docs/adr/0079); the
- * sweep does <= 2D events, since each cursor crosses each distinct position once.
+ * (doc, field) <= 1,048,575, because a position is a per-(doc,field) token ordinal and a
+ * document is capped at BM25_DOC_TOKEN_LIMIT tokens on BOTH ingest paths (docs/adr/0079,
+ * 0133); the sweep does <= 2D events, since each cursor crosses each distinct position
+ * once.
  *
  * Each augmenting search visits each group at most once (visited[]), and a group's
  * frame costs O(G) bit tests + O(N) assignment scans + O(N) for sdr_first_free -- O(N)
  * and not O(tf) because at most N positions are ever assigned, so at most N+1 of a
  * group's in-window positions can be occupied before an unassigned one turns up. That
  * is O(G*(G+N)) per event and O(D*G*(G+N)) overall: at the simultaneous ceiling of all
- * three, order 1e9 integer ops for ONE candidate document -- roughly an order of
- * magnitude above the ordered path's own worst case (|list_0| * N * log L ~ 7e7) and
- * the counting sweep's (O(m log m) ~ 9e7), which is why it runs only when the counting
+ * three, order 1.6e10 integer ops for ONE candidate document (it was 1e9 while the
+ * document ceiling was 65,535; ADR 0133 raised D 16-fold) -- roughly an order of
+ * magnitude above the ordered path's own worst case (|list_0| * N * log L ~ 1.3e9) and
+ * the counting sweep's (O(m log m) ~ 1.7e9), which is why it runs only when the counting
  * proof is void and why every event carries a CHECK_FOR_INTERRUPTS. Reaching that
  * ceiling needs a compound dictionary, a 64-word phrase whose words alias each other's
  * lexemes at shared document positions, and documents at the token cap; realistic G is
@@ -436,7 +438,7 @@ counting_sweep(const Tagged *merged, uint32 m, int ngroups, const int *required,
  * stream: nothing here is indexed by D.
  *
  * REJECTED: rebuilding a Kuhn matching per candidate window, N augmentations per window
- * over D windows, order 4e10 -- the "no quadratic on user-sized input" rule (#139) all
+ * over D windows, order 7e11 -- the "no quadratic on user-sized input" rule (#139) all
  * over again.
  * ---------------------------------------------------------------------------
  */
@@ -838,8 +840,9 @@ unordered_match(const uint32 *const *pos, const uint32 *npos, int nterms, int sl
          *
          * The check is per SLOT, not per comparison, and that is a deliberate floor
          * rather than an oversight: at the simultaneous ceiling (64 slots x 64 groups
-         * x 65535 positions) it leaves a few million uint32 compares between two
-         * cancellation points -- milliseconds, not the unbounded window this file's
+         * x 1,048,575 positions) it leaves some tens of millions of uint32 compares
+         * between two cancellation points -- tens of milliseconds, not the unbounded
+         * window this file's
          * standard exists to prevent. Pushing it into the inner loop would cost ~2000
          * checks per candidate document per field on the ordinary path, where every
          * list differs and ngroups grows to nterms, to buy cancellation latency

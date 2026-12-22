@@ -99,3 +99,22 @@ any build step and on a laptop with nothing installed.
   only against this repo's own identity. A malformed-but-self-consistent manifest still passes.
 - CI now depends on `python3` being present before the build. It already was, for the oracle TAP
   suite, but this makes it a hard dependency of the first step.
+
+## Addendum (2026-11-17)
+
+The version derivation changed with the no-SQL 1.0.1 release (ADR 0128, PRs #360 and #362).
+META.json's `version` (and `provides.version`, which must equal it) is now an `X.Y.N` patch
+release of the control file's `default_version` `X.Y`, not exactly its padded form, and
+`.pgx-build.yml`'s `version` must equal META.json's release version rather than
+`default_version`, because the PGX/PGDG packages are labelled from it. A 1.0 -> 1.1 bump that
+forgets the manifests is still caught. The "two-file edit minimum" above no longer holds for a
+no-SQL patch release, which edits META.json and `.pgx-build.yml` but leaves the control file
+alone and ships no update script.
+
+## Addendum (2026-12-22)
+
+The `X.Y.N` rule in the 2026-11-17 addendum is superseded by ADR 0135: META.json's version is
+any `1.x.y` release of the SQL major at or above `default_version`, and the gate now also
+compares the REINDEX triggers in `src/` (`BM25_ANALYZER_REVISION`, `BM25_CJK_REVISION`,
+`BM25_OLDEST_READABLE`) with a committed table of what each release shipped, refusing a
+trigger bump without a minor version bump.

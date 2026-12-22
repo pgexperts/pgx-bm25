@@ -32,7 +32,7 @@ use Bm25LogCheck;
 # transaction wrote WAL of its own; an xid-only transaction commits asynchronously.
 # An immediate stop discards everything past the last flush, and recovery replays
 # none of it: the forge was lost, the in-flight upgrade was lost, and every run landed
-# on the plain as-built index, which also reads format_version 8. So:
+# on the plain as-built index, which also reads format_version 10. So:
 #   (b1) forge the legacy metapage, CHECKPOINT it into the data files, then crash;
 #   (b2) run the upgrade to completion, flush WAL with pg_switch_wal() -- whose
 #        XLOG_SWITCH record is XLogFlush()ed on insert -- NOT a checkpoint, so
@@ -75,15 +75,17 @@ is($node->safe_psql('postgres', qq{SELECT format_version FROM bm25_stats('rt_bm2
 my $summary_a = $node->safe_psql('postgres', qq{SELECT bm25_upgrade('rt_bm25')});
 # The target version in these assertions tracks BM25_FORMAT_VERSION and must be bumped
 # with it (v6 -> v7 for the pending-document spanning change #57; v7 -> v8 for the
-# pending per-field doclen array, #184).
-like($summary_a, qr/^upgraded 0 segments: v5 -> v8$/,
+# pending per-field doclen array, #184; v8 -> v9 for pending term pieces, ADR 0131;
+# v9 -> v10 for the raised document token ceiling, ADR 0133).
+like($summary_a, qr/^upgraded 0 segments: v5 -> v10$/,
 	'round-trip: metadata-only upgrade summary (no segment rewrite registered)');
 
 is($node->safe_psql('postgres', qq{SELECT format_version FROM bm25_stats('rt_bm25')}),
-	'8', 'round-trip: format_version reaches 8 after upgrade');
+	'10', 'round-trip: format_version reaches 10 after upgrade');
 is($node->safe_psql('postgres', qq{SELECT min_read_version FROM bm25_stats('rt_bm25')}),
 	'5', 'round-trip: min_read_version reaches 5 (BM25_OLDEST_READABLE) after upgrade -- '
-	   . 'both lazy floors (the v7 spanning one and the v8 per-field-doclen one) are '
+	   . 'the lazy floors (the v7 spanning one, the v8 per-field-doclen one, the '
+	   . 'v9 term-piece one and the v10 wide-document one) are '
 	   . 'raised by WRITES, not by an upgrade, and this fixture only ever built');
 
 my $after_a = $node->safe_psql('postgres', $ranked_a);
@@ -120,7 +122,7 @@ ok($before_b ne '', 'crash: baseline ranked query returns rows before upgrade');
 my $heap_b = $node->safe_psql('postgres', qq{SELECT count(*) FROM cu WHERE body LIKE '%quartz%'});
 
 # The WAL-logged state that tells the landings apart. format_version alone cannot:
-# the as-built index and the upgraded one both read 8. pending_ndocs and the
+# the as-built index and the upgraded one both read 9. pending_ndocs and the
 # retired-range count move only in records the upgrade writes (the seal's publish
 # record and the swap record), and relation extension cannot fake them the way it
 # fakes bm25_debug_npages -- smgrzeroextend reaches the file without WAL, so a lost
@@ -155,7 +157,7 @@ sub check_queries
 
 # (b1) Pre-swap landing. Forge the legacy v5 metapage, then CHECKPOINT: the forge's
 # commit flushes nothing (see the header), so without the checkpoint the crash loses
-# it and recovery lands on the as-built v8 index -- which the format_version and
+# it and recovery lands on the as-built v10 index -- which the format_version and
 # min_read_version assertions below then catch.
 $node->safe_psql('postgres', qq{SELECT bm25_debug_stamp_version('cu_bm25', 5, 0, 0)});
 $node->safe_psql('postgres', 'CHECKPOINT');
@@ -177,7 +179,7 @@ check_queries('pre-swap crash');
 my $upgrade_start = $node->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
 my $summary_b = $node->safe_psql('postgres',
 	qq{SELECT bm25_debug_enable_synthetic_transform(true); SELECT bm25_upgrade('cu_bm25')});
-like($summary_b, qr/^upgraded [1-9]\d* segments: v5 -> v8$/m,
+like($summary_b, qr/^upgraded [1-9]\d* segments: v5 -> v10$/m,
 	'post-swap crash: the upgrade took the segment-rewrite path');
 my $upgrade_end = $node->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
 
@@ -207,9 +209,9 @@ is($node->safe_psql('postgres',
 	  . ", upgrade $upgrade_start .. $upgrade_end)");
 
 my $b2 = cu_state($node);
-is($b2->{fv}, '8', 'post-swap crash: the re-stamped format_version was replayed');
+is($b2->{fv}, '10', 'post-swap crash: the re-stamped format_version was replayed');
 # BM25_OLDEST_READABLE: the upgrade raises the forged 0 to Max(0, 5). A lazily-raised
-# floor of 8 cannot appear here -- it is written by pending APPENDS, and every append
+# floor of 8, 9 or 10 cannot appear here -- it is written by pending APPENDS, and every append
 # in this fixture happened before the forge reset the floor to 0.
 is($b2->{mrv}, '5', 'post-swap crash: min_read_version is the upgrade\'s floor');
 is($b2->{pending}, '0', 'post-swap crash: the pending tail the upgrade sealed stayed sealed');

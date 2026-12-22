@@ -29,14 +29,21 @@
 --
 -- SCALE: shrink the budget, never grow the corpus (sql/83's doctrine).
 --
--- CHOOSING THE BUDGET. Eight segments of fifty documents; the estimator's raw sum
--- puts each at ~55 kB (~86 kB before #305 shrank the accumulator's term-map entry),
--- so 256 kB is four or five segments' worth. Any budget strictly between
--- one segment and eight leaves the chunk count strictly between 1 and 8, which is
--- the ~3x margin in each direction this file needs -- deliberately not a value tuned
--- to land on a particular chunk count, since the real cut uses MEASURED residency
--- (which runs above the estimate, because the estimate charges data and not
--- allocator slack) and both numbers move with struct padding.
+-- CHOOSING THE BUDGET. Eight segments of fifty documents. Two numbers bound the
+-- budget, and they come from different places. From below, the selection trim:
+-- with its slack factor the estimate charges each segment ~111 kB, so under about
+-- 112 kB every set is infeasible and nothing merges. From above, the cut, which
+-- uses MEASURED residency: once the whole merge fits in the budget it collapses to
+-- one segment. That measured total moves with the accumulator's footprint and with
+-- the build -- #399 shrank the accumulator, and on a plain build all eight segments
+-- now fit in 248 kB (they did not fit in 256 kB on a cassert build, which adds a
+-- sentinel per chunk). Measured on PG 18.6 after #399, plain and cassert alike:
+-- 108 kB merges nothing, 112-224 kB merges into 2 or 3 segments, and a plain build
+-- collapses to one segment from 248 kB. 160 kB sits near the geometric middle of
+-- that window, about 1.4x from each edge. This file was written at 256 kB, which
+-- #399 left above the plain build's edge. It is deliberately not a value tuned to
+-- land on a particular chunk count: both edges move with struct padding and
+-- allocator rounding, so re-measure both if either moves.
 --
 -- DELIBERATELY NOT ASSERTED: the number of output segments, or any est_bytes value.
 --
@@ -77,7 +84,7 @@ WITH r AS (SELECT id FROM bmm WHERE body @@@ 'alpha'
 SELECT array_agg(id) AS ids FROM r \gset pre_rank_
 
 -- --------------------------------------------------------- (a) chunked merge
-SET bm25_native.debug_budget = '256kB';
+SET bm25_native.debug_budget = '160kB';
 SELECT bm25_merge('bmm_bm');
 -- Strictly between 1 and the pre-merge count: consolidation happened, but the
 -- budget stopped it collapsing to a single segment.

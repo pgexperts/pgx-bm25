@@ -182,6 +182,9 @@ mkdb('db_sql_ascii', 'SQL_ASCII');
       . "CREATE INDEX s_bm ON s USING bm25_native (body) WITH (language = 'english')");
     is(q8('db_sql_ascii', "SELECT array_agg(id ORDER BY id) FROM s WHERE body @@@ '$moskva'"),
         '{1}', 'SQL_ASCII: high bytes are word bytes');
+    # #375 separates curly quotes in a UTF8 database only: here they are unchecked bytes.
+    is(q8('db_sql_ascii', "SELECT bm25_debug_tokenize('\x{201C}quoted\x{201D}', 'standard', 'none', 'english')"),
+        u8("{\x{201C}quoted\x{201D}}"), 'SQL_ASCII: curly quotes stay inside the term');
 }
 
 # ---------------------------------------------------------------- UTF-8 control
@@ -193,6 +196,25 @@ is(q8('postgres',
       . "'standard', 'none', 'english')"),
     u8("{$moskva,$stolica,$rossii,$aerger,b\x{FC}rger,caf\x{E9},\x{3A3}\x{3BF}\x{3C6}\x{3AF}\x{3B1}}"),
     'UTF8: tokenization of a multilingual sample is unchanged');
+
+# Revision 7 (#375, ADR 0130): a UTF8 database classes U+0080-U+00FF as a LATIN1 database
+# does, so the same text splits at the same characters in both. Compared over the whole
+# range, since the two use different tables: the generated LATIN1 one for a byte, the
+# separator ranges of src/bm25_cjk.c for a code point. This is what holds them together, so
+# it asks the 'cjk' tokenizer, whose table that is, as well as 'standard'.
+{
+    my $sql = q{SELECT string_agg(to_hex(b), ' ' ORDER BY b) FROM generate_series(128, 255) b }
+      . q{WHERE cardinality(bm25_debug_tokenize('x' || }
+      . q{convert_from(set_byte('\x00'::bytea, 0, b), 'LATIN1') || 'y', }
+      . q{'standard', 'none', 'english')) = 2};
+    my $latin1 = $node->safe_psql('db_latin1', $sql);
+    like($latin1, qr/\ba0\b.*\bab\b.*\bd7\b/, 'LATIN1: no-break space, guillemet, times sign separate');
+    is($node->safe_psql('postgres', $sql), $latin1,
+        'UTF8: U+0080-U+00FF separate exactly where LATIN1 does');
+    (my $cjk = $sql) =~ s/'standard'/'cjk'/;
+    is($node->safe_psql('postgres', $cjk), $latin1,
+        "UTF8: 'cjk' separates U+0080-U+00FF exactly where LATIN1 does");
+}
 
 $node->stop;
 bm25_check_logs($node);

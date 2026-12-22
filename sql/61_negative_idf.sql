@@ -69,34 +69,21 @@ SELECT bm25_seal('nidf_bm25');
 
 -- Delete two thirds of the corpus and tombstone it.  No merge, so the dictionary
 -- df stays 3000 while live_ndocs falls to 1000: df > N, and the idf goes negative.
+-- A serial CREATE INDEX numbers documents in heap (ctid) order, so a row's local docid
+-- is its rank by ctid -- not id - 1: the free-space map can put a later row on an
+-- earlier page. Recorded before the DELETE hides the rows.
+CREATE TEMP TABLE nidf_docid AS
+  SELECT id, row_number() OVER (ORDER BY ctid) - 1 AS docid FROM nidf;
 DELETE FROM nidf WHERE id > 1000;
--- VACUUM hands bulkdelete only REMOVABLE tuples. Another backend in this database
--- holding an older snapshot (in installcheck, an autovacuum worker's ANALYZE) leaves
--- the rows deleted above "recently dead": bulkdelete never sees them and nothing is
--- tombstoned. Each VACUUM that depends on reclaiming them waits for no other backend
--- here to hold an xmin first; sql/17_delete documents the mechanism and why the wait
--- is sufficient, not just a narrower race.
-CREATE FUNCTION pg_temp.wait_for_xmin_horizon() RETURNS void AS $$
-DECLARE
-  deadline timestamptz := clock_timestamp() + interval '30 seconds';
-BEGIN
-  LOOP
-    PERFORM pg_stat_clear_snapshot();   -- else pg_stat_activity is cached per xact
-    EXIT WHEN NOT EXISTS (
-      SELECT 1 FROM pg_stat_activity
-       WHERE datname = current_database()
-         AND pid <> pg_backend_pid()
-         AND backend_xmin IS NOT NULL);
-    IF clock_timestamp() > deadline THEN
-      RAISE EXCEPTION
-        'xmin horizon still held by another backend after 30s; VACUUM cannot reclaim';
-    END IF;
-    PERFORM pg_sleep(0.01);
-  END LOOP;
-END
-$$ LANGUAGE plpgsql;
-SELECT pg_temp.wait_for_xmin_horizon();
-VACUUM nidf;
+-- Tombstoned through the lever that writes bulkdelete's tombstone without VACUUM
+-- (bm25_debug_livedocs_clear), not through VACUUM itself. VACUUM merges right after it
+-- tombstones, and a lone segment past the tombstone threshold is now rewritten too
+-- (#399), which drops the dead documents and with them the df > N state this file
+-- needs. The state is still a production one -- tombstones below the threshold, or a
+-- vacuum whose opportunistic merge loses the singleton -- and the lever reaches it
+-- deterministically.
+SELECT count(bm25_debug_livedocs_clear('nidf_bm25', 0, docid)) AS tombstoned
+  FROM nidf_docid WHERE id > 1000;
 
 SELECT (SELECT count(*) FROM nidf) AS live_rows;
 
@@ -151,12 +138,10 @@ SELECT array_agg(id ORDER BY id) AS rare_hits
 -- After a merge the dictionary df is rebuilt from live docs only, so idf leaves
 -- the clamped regime -- and the two paths must still agree.
 --
--- The merge has to happen for that to be true. bm25_merge_select chooses nothing
--- from a one-segment catalog, so on the index as it stands bm25_merge is a no-op
--- and df stays 3000. A second, unrelated segment lets the tombstone rule pick the
--- two-thirds-dead one and rewrite it alone.
-INSERT INTO nidf VALUES (5001, 'unrelated');
-SELECT bm25_seal('nidf_bm25');
+-- The merge has to happen for that to be true. The tombstone rule picks the
+-- two-thirds-dead segment and rewrites it alone, although it is the only one: until
+-- #399 a one-segment catalog chose nothing, and this file added an unrelated second
+-- segment to get the merge.
 SELECT ndocs, live_ndocs, chosen FROM bm25_debug_merge_plan('nidf_bm25') ORDER BY gen;
 SELECT bm25_merge('nidf_bm25');
 SELECT df AS dict_df_after_merge, df <= (SELECT count(*) FROM nidf) AS left_clamped_regime
@@ -189,9 +174,12 @@ SELECT g,
        repeat('xterm ', CASE WHEN g <= 256 THEN 1 + (g % 7) ELSE 1 END) || 'filler' || g
   FROM generate_series(1, 3000) g;
 CREATE INDEX nidb_bm25 ON nidb USING bm25_native (body);
+CREATE TEMP TABLE nidb_docid AS
+  SELECT id, row_number() OVER (ORDER BY ctid) - 1 AS docid FROM nidb;
 DELETE FROM nidb WHERE id > 1000;
-SELECT pg_temp.wait_for_xmin_horizon();
-VACUUM nidb;
+-- The same lever, for the same reason as nidf's.
+SELECT count(bm25_debug_livedocs_clear('nidb_bm25', 0, docid)) AS tombstoned
+  FROM nidb_docid WHERE id > 1000;
 
 SELECT df > (SELECT count(*) FROM nidb) AS df_exceeds_live_rows
   FROM bm25_debug_terms('nidb_bm25') WHERE term = 'xterm';

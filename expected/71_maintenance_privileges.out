@@ -34,10 +34,10 @@ SELECT bm25_merge('mp_idx');
 (1 row)
 
 SELECT bm25_upgrade('mp_idx');
-NOTICE:  bm25: index already at format version 8
-     bm25_upgrade     
-----------------------
- already current (v8)
+NOTICE:  bm25: index already at format version 10
+     bm25_upgrade      
+-----------------------
+ already current (v10)
 (1 row)
 
 SELECT ndocs FROM bm25_stats('mp_idx');

@@ -91,7 +91,7 @@ SELECT bm25_debug_seg_doc_live('probe_bm', 0, 0) AS doc0_live;
 -- nonsense returned stems and reported nothing -- the same accepted-and-ignored defect
 -- HDL-07 fixed on the reloption, sitting on the surface a test would have used to
 -- notice it. It now goes through bm25_validate_tokenizer, the SAME function the
--- `tokenizer` reloption uses, so both surfaces accept exactly "standard".
+-- `tokenizer` reloption uses, so both surfaces accept exactly the same set.
 --
 -- Pinned here and not only at the reloption (expected/23_reloptions.out): the whole
 -- point is that the two doors give the same answer, and a pin on one door cannot show

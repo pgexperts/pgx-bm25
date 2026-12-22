@@ -1,0 +1,16 @@
+-- 157_standard_punctuation: which non-ASCII characters separate words under
+-- tokenizer = 'standard' in a UTF8 database (#375, analyzer revision 7, ADR 0130).
+--
+-- Before revision 7 every multibyte character was a word character, so a curly quote or a
+-- dash was stored inside the term beside it and a query for the bare word missed the row.
+-- Now a character separates when the 'cjk' classifier's table calls it a separator; in
+-- U+0080-U+00FF that is every character but a letter. Everything else still joins: letters
+-- and marks of every script, CJK characters, the zero-width joiners, fullwidth letters and
+-- digits (stored as written; only 'cjk' folds width).
+--
+-- Other encodings keep the old rule; t/026 and t/039 cover them. In any encoding but UTF8
+-- this suite skips (the alternative expected file). The test data folds the same under C
+-- and C.UTF-8, so the folding-collation CI job shares the expected output.
+SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
+\if :skip_test
+\quit

@@ -1,0 +1,17 @@
+-- 154_cjk_fingerprint: the analyzer fingerprint and its gates under tokenizer = 'cjk'
+-- (design spec 2026-12-17, section 4.3).
+--
+-- 'cjk' moves fingerprint component 4 (tokenizer_type = 1) and appends component 8, a
+-- hash of the 'cjk' path's own revision and of what its character layer does. A
+-- 'standard' index's fingerprint is untouched by any of this (t/038 pins it to
+-- literals), so switching an index between tokenizers with ALTER INDEX must trip the
+-- existing gates on scan and on insert until REINDEX, in both directions.
+--
+-- The mismatch messages carry fingerprint values, which differ between server majors
+-- (component 7 hashes the Snowball dictionary's output, and PostgreSQL 18 updated
+-- Snowball). err_of masks the numbers, and the one uncatchable WARNING is shown at
+-- VERBOSITY sqlstate, which prints its level and SQLSTATE and nothing else. The insert
+-- WARNING's primary line is integer-free by design (sql/102), so it is shown in full.
+SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
+\if :skip_test
+\quit

@@ -87,7 +87,7 @@ SELECT bm25_debug_write_optional_region('fc_bm25');
  
 (1 row)
 
-SELECT bm25_debug_stamp_version('fc_bm25', 9, 5, (1::bigint<<31));
+SELECT bm25_debug_stamp_version('fc_bm25', 11, 5, (1::bigint<<31));
  bm25_debug_stamp_version 
 --------------------------
  
@@ -111,8 +111,8 @@ SELECT id FROM fc WHERE body @@@ 'tortoise' ORDER BY body &@@ 'tortoise' LIMIT 3
   3
 (3 rows)
 
--- Boundary: a floor exactly at this build's version still reads (8 is NOT > 8).
-SELECT bm25_debug_stamp_version('fc_bm25', 9, 8, 0);
+-- Boundary: a floor exactly at this build's version still reads (10 is NOT > 10).
+SELECT bm25_debug_stamp_version('fc_bm25', 11, 10, 0);
  bm25_debug_stamp_version 
 --------------------------
  
@@ -124,9 +124,9 @@ SELECT count(*) FROM fc WHERE body @@@ 'tortoise';
     20
 (1 row)
 
--- (D) Breaking future version: floor raised one past this build (9 > 8) -- the forward
+-- (D) Breaking future version: floor raised one past this build (11 > 10) -- the forward
 -- check refuses cleanly, with a message distinct from (B)'s backward-refuse.
-SELECT bm25_debug_stamp_version('fc_bm25', 9, 9, 0);
+SELECT bm25_debug_stamp_version('fc_bm25', 11, 11, 0);
  bm25_debug_stamp_version 
 --------------------------
  
@@ -134,10 +134,10 @@ SELECT bm25_debug_stamp_version('fc_bm25', 9, 9, 0);
 
 \set VERBOSITY terse
 SELECT count(*) FROM fc WHERE body @@@ 'tortoise';
-ERROR:  bm25: index requires extension format >= 9; this build is 8
+ERROR:  bm25: index requires extension format >= 11; this build is 10
 \set VERBOSITY default
 -- Restore to the current version so cleanup doesn't trip the gate.
-SELECT bm25_debug_stamp_version('fc_bm25', 8, 5, 4);
+SELECT bm25_debug_stamp_version('fc_bm25', 10, 5, 4);
  bm25_debug_stamp_version 
 --------------------------
  
@@ -152,15 +152,15 @@ SELECT bm25_debug_stamp_version('fc_bm25', 5, 0, 0);
 (1 row)
 
 SELECT bm25_upgrade('fc_bm25');
-         bm25_upgrade          
--------------------------------
- upgraded 0 segments: v5 -> v8
+          bm25_upgrade          
+--------------------------------
+ upgraded 0 segments: v5 -> v10
 (1 row)
 
 SELECT format_version, min_read_version FROM bm25_stats('fc_bm25');
  format_version | min_read_version 
 ----------------+------------------
-              8 |                5
+             10 |                5
 (1 row)
 
 -- The legacy poke zeroed feature_flags, so the upgrade drives the
@@ -182,10 +182,10 @@ SELECT id FROM fc WHERE body @@@ 'tortoise' ORDER BY body &@@ 'tortoise' LIMIT 3
 (3 rows)
 
 SELECT bm25_upgrade('fc_bm25');
-NOTICE:  bm25: index already at format version 8
-     bm25_upgrade     
-----------------------
- already current (v8)
+NOTICE:  bm25: index already at format version 10
+     bm25_upgrade      
+-----------------------
+ already current (v10)
 (1 row)
 
 -- (F) bm25_upgrade SEGMENT-REWRITE path via a test-only synthetic transform.
@@ -211,15 +211,15 @@ SELECT bm25_debug_stamp_version('fc_bm25', 5, 0, 0);
 (1 row)
 
 SELECT bm25_upgrade('fc_bm25');
-         bm25_upgrade          
--------------------------------
- upgraded 1 segments: v5 -> v8
+          bm25_upgrade          
+--------------------------------
+ upgraded 1 segments: v5 -> v10
 (1 row)
 
 SELECT format_version, min_read_version FROM bm25_stats('fc_bm25');
  format_version | min_read_version 
 ----------------+------------------
-              8 |                5
+             10 |                5
 (1 row)
 
 SELECT id FROM fc WHERE body @@@ 'tortoise' ORDER BY body &@@ 'tortoise' LIMIT 3;
@@ -325,15 +325,15 @@ SELECT bm25_debug_stamp_version('fc_bm25', 6, 7, 4);
 (1 row)
 
 SELECT bm25_upgrade('fc_bm25');                     -- identity / metadata-only path
-         bm25_upgrade          
--------------------------------
- upgraded 0 segments: v6 -> v8
+          bm25_upgrade          
+--------------------------------
+ upgraded 0 segments: v6 -> v10
 (1 row)
 
 SELECT format_version, min_read_version FROM bm25_stats('fc_bm25');
  format_version | min_read_version 
 ----------------+------------------
-              8 |                7
+             10 |                7
 (1 row)
 
 SELECT bm25_debug_enable_synthetic_transform(true);
@@ -349,15 +349,15 @@ SELECT bm25_debug_stamp_version('fc_bm25', 6, 7, 4);
 (1 row)
 
 SELECT bm25_upgrade('fc_bm25');                     -- segment-rewrite + swap path
-         bm25_upgrade          
--------------------------------
- upgraded 2 segments: v6 -> v8
+          bm25_upgrade          
+--------------------------------
+ upgraded 2 segments: v6 -> v10
 (1 row)
 
 SELECT format_version, min_read_version FROM bm25_stats('fc_bm25');
  format_version | min_read_version 
 ----------------+------------------
-              8 |                7
+             10 |                7
 (1 row)
 
 SELECT bm25_debug_enable_synthetic_transform(false);
@@ -375,15 +375,15 @@ SELECT bm25_debug_stamp_version('fc_bm25', 6, 5, 4);
 (1 row)
 
 SELECT bm25_upgrade('fc_bm25');
-         bm25_upgrade          
--------------------------------
- upgraded 0 segments: v6 -> v8
+          bm25_upgrade          
+--------------------------------
+ upgraded 0 segments: v6 -> v10
 (1 row)
 
 SELECT format_version, min_read_version FROM bm25_stats('fc_bm25');
  format_version | min_read_version 
 ----------------+------------------
-              8 |                5
+             10 |                5
 (1 row)
 
 DROP TABLE fc;
@@ -407,7 +407,7 @@ CREATE INDEX fl_bm25 ON fl USING bm25_native (body);
 SELECT format_version, min_read_version AS floor_after_build FROM bm25_stats('fl_bm25');
  format_version | floor_after_build 
 ----------------+-------------------
-              8 |                 5
+             10 |                 5
 (1 row)
 
 INSERT INTO fl VALUES (2, 'hare tortoise');

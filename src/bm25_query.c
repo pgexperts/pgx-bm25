@@ -32,19 +32,21 @@
  * tree; far deeper than any realistic query (a handful of levels). */
 #define BM25_QUERY_MAX_DEPTH 32
 
-static BM25Query *parse_node(JsonbContainer *obj, const BM25FieldConfig *fields,
-                             uint32 field_count, int depth, int *nleaves,
-                             int *nnodes);
+static BM25Query *parse_node(JsonbContainer *obj, const BM25AnalyzerConfig *cfg,
+                             const BM25FieldConfig *fields, uint32 field_count,
+                             int depth, int *nleaves, int *nnodes);
 static BM25Query *parse_leaf(JsonbContainer *args, BM25QKind kind,
+                             const BM25AnalyzerConfig *cfg,
                              const BM25FieldConfig *fields, uint32 field_count,
                              int *nleaves);
-static BM25Query *parse_boolean(JsonbContainer *args, const BM25FieldConfig *fields,
-                                uint32 field_count, int depth, int *nleaves,
-                                int *nnodes);
-static BM25Query *parse_boost(JsonbContainer *args, const BM25FieldConfig *fields,
-                              uint32 field_count, int depth, int *nleaves,
-                              int *nnodes);
+static BM25Query *parse_boolean(JsonbContainer *args, const BM25AnalyzerConfig *cfg,
+                                const BM25FieldConfig *fields, uint32 field_count,
+                                int depth, int *nleaves, int *nnodes);
+static BM25Query *parse_boost(JsonbContainer *args, const BM25AnalyzerConfig *cfg,
+                              const BM25FieldConfig *fields, uint32 field_count,
+                              int depth, int *nleaves, int *nnodes);
 static BM25Query **parse_node_array(JsonbContainer *args, const char *key,
+                                    const BM25AnalyzerConfig *cfg,
                                     const BM25FieldConfig *fields, uint32 field_count,
                                     int depth, int *out_n, int *nleaves, int *nnodes);
 static void check_node_keys(JsonbContainer *args, const char *nodename,
@@ -55,7 +57,8 @@ static void get_required_string(JsonbContainer *args, const char *key,
                                 const char *nodename, char **out_text, int *out_len);
 static int  get_optional_int(JsonbContainer *args, const char *key, int dflt);
 static bool get_optional_bool(JsonbContainer *args, const char *key, bool dflt);
-static void validate_wildcard_pattern(const char *pattern, int patlen);
+static void validate_wildcard_pattern(const BM25AnalyzerConfig *cfg, const char *pattern,
+                                      int patlen);
 static void flatten_recurse(BM25Query *node, double boost_acc, bool negated_acc,
                             BM25Query **leaves, int *n, int max);
 
@@ -204,8 +207,9 @@ check_node_keys(JsonbContainer *args, const char *nodename, const char *const *a
  * itself an object -- the leaf/boolean/boost "args").
  */
 static BM25Query *
-parse_node(JsonbContainer *obj, const BM25FieldConfig *fields,
-          uint32 field_count, int depth, int *nleaves, int *nnodes)
+parse_node(JsonbContainer *obj, const BM25AnalyzerConfig *cfg,
+          const BM25FieldConfig *fields, uint32 field_count,
+          int depth, int *nleaves, int *nnodes)
 {
     JsonbIterator      *it;
     JsonbIteratorToken   tok;
@@ -270,17 +274,17 @@ parse_node(JsonbContainer *obj, const BM25FieldConfig *fields,
     args = val.val.binary.data;
 
     if (strcmp(keystr, "match") == 0)
-        node = parse_leaf(args, BM25Q_MATCH, fields, field_count, nleaves);
+        node = parse_leaf(args, BM25Q_MATCH, cfg, fields, field_count, nleaves);
     else if (strcmp(keystr, "term") == 0)
-        node = parse_leaf(args, BM25Q_TERM, fields, field_count, nleaves);
+        node = parse_leaf(args, BM25Q_TERM, cfg, fields, field_count, nleaves);
     else if (strcmp(keystr, "phrase") == 0)
-        node = parse_leaf(args, BM25Q_PHRASE, fields, field_count, nleaves);
+        node = parse_leaf(args, BM25Q_PHRASE, cfg, fields, field_count, nleaves);
     else if (strcmp(keystr, "wildcard") == 0)
-        node = parse_leaf(args, BM25Q_WILDCARD, fields, field_count, nleaves);
+        node = parse_leaf(args, BM25Q_WILDCARD, cfg, fields, field_count, nleaves);
     else if (strcmp(keystr, "boolean") == 0)
-        node = parse_boolean(args, fields, field_count, depth, nleaves, nnodes);
+        node = parse_boolean(args, cfg, fields, field_count, depth, nleaves, nnodes);
     else if (strcmp(keystr, "boost") == 0)
-        node = parse_boost(args, fields, field_count, depth, nleaves, nnodes);
+        node = parse_boost(args, cfg, fields, field_count, depth, nleaves, nnodes);
     else
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -387,6 +391,18 @@ get_optional_bool(JsonbContainer *args, const char *key, bool dflt)
     return jv.val.boolean;
 }
 
+static int
+count_stars(const char *s, int len)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < len; i++)
+        if (s[i] == '*')
+            n++;
+    return n;
+}
+
 /*
  * validate_wildcard_pattern -- the D9 guardrail, checked at PARSE time so it
  * fires identically whether the tree reaches the scan via @@@ (filter) or &@@
@@ -406,12 +422,20 @@ get_optional_bool(JsonbContainer *args, const char *key, bool dflt)
  * checks are PGC_SUSET (bm25_wildcard_max_pattern_length /
  * bm25_wildcard_max_stars, bm25_handler.c), the same class as min_prefix and
  * max_expansions per ADR 0025.
+ *
+ * Under tokenizer = 'cjk' everything but the length cap judges the FOLDED pattern (#377),
+ * through the expander's own fold, so a fullwidth star is the star it will act as and a
+ * prefix has the length it will be scanned with. Under 'standard', and with cfg NULL
+ * (bm25_query_validate: no index, so no tokenizer to fold for), the raw bytes are judged.
+ * The expander repeats every check on its own fold and remains the authority.
  */
 static void
-validate_wildcard_pattern(const char *pattern, int patlen)
+validate_wildcard_pattern(const BM25AnalyzerConfig *cfg, const char *pattern, int patlen)
 {
+    char       *folded = NULL;
+    const char *judged = pattern;
+    int         judgedlen = patlen;
     const char *star;
-    const char *p;
     int         prefixlen;
     int         nstars;
 
@@ -422,14 +446,21 @@ validate_wildcard_pattern(const char *pattern, int patlen)
      * (QRY-06): the matcher runs on the case-FOLDED pattern, whose length can differ in
      * either direction. Kept here because it is cheap and rejects the obvious cases
      * before any per-byte scan; the authoritative re-check against the folded pattern
-     * lives in bm25_dict_expand_wildcard, where the fold has actually happened. */
+     * lives in bm25_dict_expand_wildcard, where the fold has actually happened.
+     *
+     * Raw under 'cjk' too: the setting covers the written pattern as well as the folded
+     * one, and this is what bounds the fold below. */
     if (patlen > bm25_wildcard_max_pattern_length)
         ereport(ERROR,
                 (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                  errmsg("bm25: wildcard pattern length %d exceeds bm25_native.wildcard_max_pattern_length (%d)",
                         patlen, bm25_wildcard_max_pattern_length)));
 
-    star = memchr(pattern, '*', (size_t) patlen);
+    /* false: a pattern no 'cjk' term can match is the expander's verdict, not parse's. */
+    if (cfg != NULL && cfg->tokenizer_type == BM25_TOKENIZER_CJK)
+        judged = folded = bm25_wildcard_fold_pattern(cfg, pattern, patlen, false, &judgedlen);
+
+    star = memchr(judged, '*', (size_t) judgedlen);
 
     if (star == NULL)
         ereport(ERROR,
@@ -437,7 +468,7 @@ validate_wildcard_pattern(const char *pattern, int patlen)
                  errmsg("bm25: wildcard pattern \"%.*s\" has no '*'",
                         patlen, pattern)));
 
-    prefixlen = (int) (star - pattern);
+    prefixlen = (int) (star - judged);
     if (prefixlen < bm25_wildcard_min_prefix)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -447,22 +478,26 @@ validate_wildcard_pattern(const char *pattern, int patlen)
     /* Star count over the WHOLE pattern, not just after the prefix: each '*' is
      * an independent backtrack point for bm25_glob_match, and a run like
      * "a*a*a*...a" is exactly the worst-case shape its header comment describes.
-     * Bounded by patlen (already capped above, max 8192), so this loop needs no
+     * Bounded by patlen (already capped above, max 8192), so count_stars needs no
      * interrupt check of its own -- same reasoning ADR 0024 applies to any loop
-     * bounded by a small compile-time-like constant. */
-    nstars = 0;
-    for (p = pattern; p < pattern + patlen; p++)
-        if (*p == '*')
-            nstars++;
+     * bounded by a small compile-time-like constant. The detail is for the case where
+     * the count exceeds the ASCII stars the caller can see in the pattern. */
+    nstars = count_stars(judged, judgedlen);
     if (nstars > bm25_wildcard_max_stars)
         ereport(ERROR,
                 (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                  errmsg("bm25: wildcard pattern has %d '*' wildcards, maximum is %d (bm25_native.wildcard_max_stars)",
-                        nstars, bm25_wildcard_max_stars)));
+                        nstars, bm25_wildcard_max_stars),
+                 nstars > count_stars(pattern, patlen)
+                 ? errdetail("Width folding turns a fullwidth asterisk into a wildcard.")
+                 : 0));
+
+    if (folded != NULL)
+        pfree(folded);
 }
 
 static BM25Query *
-parse_leaf(JsonbContainer *args, BM25QKind kind,
+parse_leaf(JsonbContainer *args, BM25QKind kind, const BM25AnalyzerConfig *cfg,
           const BM25FieldConfig *fields, uint32 field_count, int *nleaves)
 {
     BM25Query *n;
@@ -535,7 +570,7 @@ parse_leaf(JsonbContainer *args, BM25QKind kind,
             break;
         case BM25Q_WILDCARD:
             get_required_string(args, "pattern", "wildcard", &n->text, &n->textlen);
-            validate_wildcard_pattern(n->text, n->textlen);
+            validate_wildcard_pattern(cfg, n->text, n->textlen);
             break;
         default:
             elog(ERROR, "bm25: parse_leaf called with non-leaf kind %d", (int) kind);
@@ -553,6 +588,7 @@ parse_leaf(JsonbContainer *args, BM25QKind kind,
  */
 static BM25Query **
 parse_node_array(JsonbContainer *args, const char *key,
+                 const BM25AnalyzerConfig *cfg,
                  const BM25FieldConfig *fields, uint32 field_count,
                  int depth, int *out_n, int *nleaves, int *nnodes)
 {
@@ -609,8 +645,8 @@ parse_node_array(JsonbContainer *args, const char *key,
                     (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                      errmsg("bm25: \"%s\" array element must be a query node object", key)));
 
-        list = lappend(list, parse_node(elem.val.binary.data, fields, field_count, depth + 1,
-                                        nleaves, nnodes));
+        list = lappend(list, parse_node(elem.val.binary.data, cfg, fields, field_count,
+                                        depth + 1, nleaves, nnodes));
     }
 
     n = list_length(list);
@@ -633,8 +669,9 @@ parse_node_array(JsonbContainer *args, const char *key,
  * would otherwise materialize match-all-minus-excluded, which D6 explicitly
  * disallows as expensive and surprising. */
 static BM25Query *
-parse_boolean(JsonbContainer *args, const BM25FieldConfig *fields,
-             uint32 field_count, int depth, int *nleaves, int *nnodes)
+parse_boolean(JsonbContainer *args, const BM25AnalyzerConfig *cfg,
+             const BM25FieldConfig *fields, uint32 field_count,
+             int depth, int *nleaves, int *nnodes)
 {
     BM25Query *n;
 
@@ -646,12 +683,12 @@ parse_boolean(JsonbContainer *args, const BM25FieldConfig *fields,
     n->boost    = 1.0;
     n->leaf_bit = -1;
 
-    n->must     = parse_node_array(args, "must", fields, field_count, depth, &n->nmust,
-                                   nleaves, nnodes);
-    n->should   = parse_node_array(args, "should", fields, field_count, depth, &n->nshould,
-                                   nleaves, nnodes);
-    n->must_not = parse_node_array(args, "must_not", fields, field_count, depth, &n->nmust_not,
-                                   nleaves, nnodes);
+    n->must     = parse_node_array(args, "must", cfg, fields, field_count, depth,
+                                   &n->nmust, nleaves, nnodes);
+    n->should   = parse_node_array(args, "should", cfg, fields, field_count, depth,
+                                   &n->nshould, nleaves, nnodes);
+    n->must_not = parse_node_array(args, "must_not", cfg, fields, field_count, depth,
+                                   &n->nmust_not, nleaves, nnodes);
 
     if (n->nmust == 0 && n->nshould == 0 && n->nmust_not > 0)
         ereport(ERROR,
@@ -667,8 +704,9 @@ parse_boolean(JsonbContainer *args, const BM25FieldConfig *fields,
  * is simpler because it is the same walk that already needs to visit every
  * node to assign leaf_bit/negated. */
 static BM25Query *
-parse_boost(JsonbContainer *args, const BM25FieldConfig *fields,
-           uint32 field_count, int depth, int *nleaves, int *nnodes)
+parse_boost(JsonbContainer *args, const BM25AnalyzerConfig *cfg,
+           const BM25FieldConfig *fields, uint32 field_count,
+           int depth, int *nleaves, int *nnodes)
 {
     BM25Query  *n;
     JsonbValue  jv;
@@ -705,13 +743,14 @@ parse_boost(JsonbContainer *args, const BM25FieldConfig *fields,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("bm25: \"boost.query\" must be a query node object")));
 
-    n->child = parse_node(jv.val.binary.data, fields, field_count, depth + 1, nleaves, nnodes);
+    n->child = parse_node(jv.val.binary.data, cfg, fields, field_count, depth + 1,
+                          nleaves, nnodes);
     return n;
 }
 
 BM25Query *
-bm25_query_parse(Jsonb *jb, const BM25FieldConfig *fields,
-                uint32 field_count, MemoryContext cxt)
+bm25_query_parse(Jsonb *jb, const BM25AnalyzerConfig *cfg,
+                const BM25FieldConfig *fields, uint32 field_count, MemoryContext cxt)
 {
     MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
     BM25Query    *root;
@@ -726,7 +765,7 @@ bm25_query_parse(Jsonb *jb, const BM25FieldConfig *fields,
      * get, so there is no separate top-level shape check to keep in sync. */
     nleaves = 0;
     nnodes = 0;
-    root = parse_node(&jb->root, fields, field_count, 0, &nleaves, &nnodes);
+    root = parse_node(&jb->root, cfg, fields, field_count, 0, &nleaves, &nnodes);
 
     MemoryContextSwitchTo(oldcxt);
     return root;
@@ -741,6 +780,10 @@ bm25_query_parse(Jsonb *jb, const BM25FieldConfig *fields,
  * raises that does not depend on the index -- malformed nodes, unknown keys, the
  * leaf and node caps, wildcard and slop policy, the folded-boost range -- is
  * raised identically here.
+ * Wildcard policy is index-free only under 'standard'. With no index there is no
+ * tokenizer, so the pattern is judged on its raw bytes, and against a 'cjk' index the
+ * verdicts can differ both ways: a pattern whose only star is fullwidth is refused here
+ * and accepted there, a fullwidth prefix too short once folded the reverse (#377).
  * Checks the rescan applies after flatten (e.g. the must_not phrase rejection in
  * bm25_rescan_parse_jsonb) are not run. Field names are NOT resolved: an unknown
  * field is only knowable against an index.
@@ -756,7 +799,7 @@ bm25_query_validate(Jsonb *jb)
     BM25Query    *leaves[BM25_QUERY_MAX_LEAVES];
     BM25Query    *root;
 
-    root = bm25_query_parse(jb, NULL, 0, cxt);
+    root = bm25_query_parse(jb, NULL, NULL, 0, cxt);
     (void) bm25_query_flatten(root, leaves, BM25_QUERY_MAX_LEAVES);
     MemoryContextDelete(cxt);
 }

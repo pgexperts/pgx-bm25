@@ -29,19 +29,43 @@ CREATE INDEX pal_idx ON pal USING bm25_native (body);
 --     ... WHERE body @@@ 'alpha' -> 0   (silently gone, permanently)
 --
 -- A row present in the table and unfindable through its index, with the loss
--- landing at seal time rather than at INSERT. The size pre-check caps total_tok
--- far below 65535, so the counter can no longer reach the wrap and the document
--- is refused loudly, at INSERT, like any other oversized one.
-INSERT INTO pal SELECT 1, trim(repeat('alpha ', 65536));
-ERROR:  bm25: document has too many tokens for the pending list
-DETAIL:  The document has 65536 tokens; the limit is 65535, because a pending term entry stores its term frequency in 16 bits.
-HINT:  Since format v7 a document may span pending pages, so this is no longer the old one-page ceiling. What remains is a token-count limit (16-bit term frequency) and a requirement that one (field, term) entry with its positions fit a single page. Reduce the document's token count, or split it across rows.
-SELECT count(*) AS rows_after_rejected_insert FROM pal;
- rows_after_rejected_insert 
-----------------------------
-                          0
+-- landing at seal time rather than at INSERT. The first fix refused the document: a
+-- size pre-check capped total_tok at 65535, below the wrap. Since v10 (ADR 0133) the
+-- ceiling is 1,048,575 and the wrap is excluded by TYPE instead: e_tf is uint32, and
+-- what reaches the on-disk uint16 is one piece's tf, which a page bounds. So the
+-- document is accepted, and the case pins what the bug lost: it is still found after
+-- the seal, with its full tf. (In its own index: a seal here would change what the
+-- cases below exercise, which is the pending list.)
+CREATE TABLE palw (id int, body text);
+CREATE INDEX palw_idx ON palw USING bm25_native (body);
+INSERT INTO palw SELECT 1, trim(repeat('alpha ', 65536));
+SET enable_seqscan = off;
+SELECT count(*) AS wrap_doc_found_pending FROM palw WHERE body @@@ 'alpha';
+ wrap_doc_found_pending 
+------------------------
+                      1
 (1 row)
 
+SELECT bm25_seal('palw_idx');
+ bm25_seal 
+-----------
+ 
+(1 row)
+
+SELECT count(*) AS wrap_doc_found_sealed FROM palw WHERE body @@@ 'alpha';
+ wrap_doc_found_sealed 
+-----------------------
+                     1
+(1 row)
+
+RESET enable_seqscan;
+SELECT term, tf FROM bm25_debug_postings('palw_idx');
+ term  |  tf   
+-------+-------
+ alpha | 65536
+(1 row)
+
+DROP TABLE palw;
 -- ---------------------------------------------------------------- size guard
 -- The report's repro: ~28k mostly-distinct tokens. This used to be REJECTED (the
 -- one-document-one-page ceiling); since v7 a document spans pages, so it is now

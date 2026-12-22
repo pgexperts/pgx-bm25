@@ -23,8 +23,11 @@
 -- pg_backend_memory_contexts while the analysis's per-tuple memory is still live
 -- (the subquery's row has not been released when the outer target list runs the
 -- scalar subquery). Measured as a SLOPE between two input sizes so the fixed costs
--- of the session drop out. Measured 80 bytes per word after the fix and 147
--- before (PG 18, english stemming of a 5-letter word); the bound sits between.
+-- of the session drop out. Both sizes are under the probe's 65,535-token cap (#374) and
+-- just under a power of two, where the doubling token array is equally full, and
+-- used_bytes rather than total_bytes keeps a partly filled memory block out of the
+-- difference. Measured 73 bytes per word after the fix and 145 before (PG 18,
+-- english stemming of a 5-letter word); the bound sits between.
 --
 -- (3) SCAN-08 has no case here. The @@@ union collector's new ceiling is 2^25
 -- term-document entries, so reaching it needs a 512 MB array and a budget above
@@ -129,7 +132,7 @@ CREATE FUNCTION analyze_bytes(nwords int) RETURNS numeric AS $$
 DECLARE
     b numeric;
 BEGIN
-    SELECT (SELECT sum(total_bytes) FROM pg_backend_memory_contexts)
+    SELECT (SELECT sum(used_bytes) FROM pg_backend_memory_contexts)
       INTO b
       FROM (SELECT bm25_debug_analyze_positions(repeat('abcde ', nwords),
                                                 'standard', 'none', 'english') AS p
@@ -141,7 +144,7 @@ BEGIN
     RETURN b;
 END
 $$ LANGUAGE plpgsql;
-SELECT (analyze_bytes(2000000) - analyze_bytes(1000000)) / 1000000 < 100
+SELECT (analyze_bytes(32000) - analyze_bytes(16000)) / 16000 < 100
        AS analysis_holds_under_100_bytes_per_word;
  analysis_holds_under_100_bytes_per_word 
 -----------------------------------------

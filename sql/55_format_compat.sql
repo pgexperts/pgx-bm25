@@ -58,7 +58,7 @@ SELECT bm25_debug_stamp_version('fc_bm25', 6, 5, 4);
 -- longer in the future and (D) began PASSING the gate it exists to trip. Re-blessing
 -- the output instead of moving the literal would have hidden that.
 SELECT bm25_debug_write_optional_region('fc_bm25');
-SELECT bm25_debug_stamp_version('fc_bm25', 9, 5, (1::bigint<<31));
+SELECT bm25_debug_stamp_version('fc_bm25', 11, 5, (1::bigint<<31));
 SELECT bm25_debug_check_optional_region('fc_bm25') AS region_survived_stamp;
 -- SAME 3 rows as the baseline, read with a real synthetic region physically
 -- present past the metapage struct -- bm25_meta_read ignores it by
@@ -66,19 +66,19 @@ SELECT bm25_debug_check_optional_region('fc_bm25') AS region_survived_stamp;
 -- write it.
 SELECT id FROM fc WHERE body @@@ 'tortoise' ORDER BY body &@@ 'tortoise' LIMIT 3;
 
--- Boundary: a floor exactly at this build's version still reads (8 is NOT > 8).
-SELECT bm25_debug_stamp_version('fc_bm25', 9, 8, 0);
+-- Boundary: a floor exactly at this build's version still reads (10 is NOT > 10).
+SELECT bm25_debug_stamp_version('fc_bm25', 11, 10, 0);
 SELECT count(*) FROM fc WHERE body @@@ 'tortoise';
 
--- (D) Breaking future version: floor raised one past this build (9 > 8) -- the forward
+-- (D) Breaking future version: floor raised one past this build (11 > 10) -- the forward
 -- check refuses cleanly, with a message distinct from (B)'s backward-refuse.
-SELECT bm25_debug_stamp_version('fc_bm25', 9, 9, 0);
+SELECT bm25_debug_stamp_version('fc_bm25', 11, 11, 0);
 \set VERBOSITY terse
 SELECT count(*) FROM fc WHERE body @@@ 'tortoise';
 \set VERBOSITY default
 
 -- Restore to the current version so cleanup doesn't trip the gate.
-SELECT bm25_debug_stamp_version('fc_bm25', 8, 5, 4);
+SELECT bm25_debug_stamp_version('fc_bm25', 10, 5, 4);
 
 -- (E) bm25_upgrade metadata-only path: a legacy v5-poked index upgrades to the current version
 --     with no segment rewrite, queries unchanged, and is idempotent.

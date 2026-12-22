@@ -100,6 +100,8 @@
 #include "postgres.h"
 
 #include "bm25.h"
+#include "bm25_cjk.h"               /* bm25_cjk_probe -- fingerprint component 8;
+                                     * bm25_cjk_classify -- the separator ranges */
 #include "access/xloginsert.h" /* log_newpage_buffer -- bm25_fieldcfg_write_init's INIT_FORKNUM write */
 #include "catalog/namespace.h"
 #include "catalog/pg_collation.h" /* DEFAULT_COLLATION_OID -- the fold's collation */
@@ -147,9 +149,13 @@ StaticAssertDecl(sizeof(BM25KeyStamp) == 12, "BM25KeyStamp is a 12-byte packed r
 #define BM25_FNV1A_OFFSET 0x811c9dc5u
 #define BM25_FNV1A_PRIME  0x01000193u
 
-/* Analyzer OUTPUT revision -- the fifth fingerprint component (there are seven; the
- * sixth, the database encoding, was appended by #151, and the seventh, the dictionary
- * probe, by #296).
+/* Analyzer OUTPUT revision -- the fifth fingerprint component (there are seven for
+ * every index; the sixth, the database encoding, was appended by #151, and the
+ * seventh, the dictionary probe, by #296. An eighth exists only for a non-standard
+ * tokenizer and carries that tokenizer's own revision, BM25_CJK_REVISION, so a change
+ * confined to the 'cjk' path is NOT a bump of this constant. The separator ranges in
+ * bm25_cjk.c are not confined to it: 'standard' splits on them too, so moving one bumps
+ * both).
  *
  * The gate's job is to refuse a scan whose analyzer would tokenize differently from
  * the one that built the index. The other components identify the analyzer's
@@ -220,8 +226,17 @@ StaticAssertDecl(sizeof(BM25KeyStamp) == 12, "BM25KeyStamp is a 12-byte packed r
  * every other database the stored segments are still correct and the REINDEX only
  * restamps -- unless the index was carried across a pg_upgrade whose stemmer changed
  * (PostgreSQL 17 -> 18 English), which is exactly what the probe now detects and what
- * the REINDEX then repairs. */
-#define BM25_ANALYZER_REVISION 6u
+ * the REINDEX then repairs.
+ *
+ * 7 = #375, a tokenization change in UTF-8 databases only: under 'standard' a multibyte
+ * character that is punctuation, a space or a control now separates words instead of
+ * joining them (bm25_next_char; ADR 0130). Revision 6 and earlier stored a curly-quoted
+ * word with its quotes, so a query for the bare word missed it. Stored terms, positions
+ * and doclen all move for text holding such a character, so require_analyzer_match =
+ * false is unsafe across this bump, as for 5. Other encodings tokenize byte-identically
+ * but pay the REINDEX too: this component is in every fingerprint, 'cjk' ones included,
+ * whose own output changes are versioned by BM25_CJK_REVISION. */
+#define BM25_ANALYZER_REVISION 7u
 
 static uint32
 bm25_fnv1a(const unsigned char *bytes, Size n, uint32 h)
@@ -474,19 +489,28 @@ bm25_validate_language(const char *value)
  * bm25_dict_expand_wildcard (bm25_seg_dict.c) and bm25_snippet.c's edge snapper.
  */
 
+/* Bit test for a bm25_sb_wordclass table; c is in 0x80-0xFF. */
+static inline bool
+sb_wordclass_bit(const uint8 *tbl, unsigned char c)
+{
+    return (tbl[(c - 0x80) >> 3] >> ((c - 0x80) & 7)) & 1;
+}
+
 /*
  * bm25_is_word_byte -- byte-level word-character test.
  *
- * In a MULTIBYTE server encoding every non-ASCII byte belongs to a multibyte
- * character and is therefore part of a word. Core full-text search's default parser
+ * In a MULTIBYTE server encoding every non-ASCII byte answers "word": it is a piece of a
+ * character, and one byte cannot say which. In UTF-8 that is NOT the tokenizer's whole
+ * rule: bm25_next_char has the character and separates at punctuation (#375). In the
+ * other multibyte encodings it is the whole rule. Core full-text search's default parser
  * states the same rule but scopes it to one case -- "any non-ascii symbol with
  * multibyte encoding with C-locale is an alpha character" (wparser_def.c) -- and
  * defers to iswalnum() otherwise. Applying it unconditionally is the deliberate
  * difference: it makes run-splitting independent of LC_CTYPE, so the same document
  * tokenizes identically on every server. That matters more here than it does for
  * tsvector, because a run boundary decides document length and therefore every score
- * derived from it, and the format contract claims exactly that determinism. The cost
- * is that non-ASCII punctuation joins its neighbours instead of separating them.
+ * derived from it, and the format contract claims exactly that determinism. The cost,
+ * which UTF-8 no longer pays, is that non-ASCII punctuation joins its neighbours.
  *
  * In a SINGLE-BYTE encoding (LATIN1, WIN1251, KOI8-R and friends) a high byte IS a
  * whole character, so whether it is a word byte depends on WHICH character the
@@ -511,7 +535,8 @@ bm25_validate_language(const char *value)
  * Exposed as a byte predicate because bm25_snippet.c walks an excerpt edge
  * BACKWARD from an arbitrary offset, where there is no character to measure yet.
  * That walk is correct for the table branch too: in a single-byte encoding a byte IS
- * a character, so there is no interior to mistake for a boundary.
+ * a character, so there is no interior to mistake for a boundary. In UTF-8 it is coarser
+ * than the tokenizer, which is safe there: see the edge rule in bm25_snippet.c.
  */
 bool
 bm25_is_word_byte(unsigned char c)
@@ -530,7 +555,7 @@ bm25_is_word_byte(unsigned char c)
         tbl = bm25_sb_wordclass(enc);
         if (tbl == NULL)
             return false;
-        return (tbl[(c - 0x80) >> 3] >> ((c - 0x80) & 7)) & 1;
+        return sb_wordclass_bit(tbl, c);
     }
     /* ASCII-only below, deliberately (TEXT-06): the high half is decided above.
      *
@@ -588,7 +613,32 @@ bm25_mblen_bounded(const char *p, int remaining)
 }
 
 /*
+ * utf8_char_is_word -- is this non-ASCII character part of a word under 'standard' in a
+ * UTF-8 database (#375, ADR 0130)?
+ *
+ * The answer comes from the 'cjk' classifier's separator ranges, shared rather than copied
+ * so the two tokenizers cannot disagree about what punctuation is, and fixed in this
+ * extension's source, so it stays independent of LC_CTYPE and of the server's Unicode
+ * version. Only the separator answer is used: CJK characters join here, and although the
+ * classifier folds width before it looks up, the term keeps the original bytes. In
+ * U+0080-U+00FF the ranges are those of the LATIN1 word table bm25_is_word_byte uses, so a
+ * text splits the same way in a LATIN1 and a UTF-8 database (t/026 compares the two).
+ * A character the table does not name joins, the rule before this one; the joiners U+200C
+ * and U+200D are among those, because they occur inside words. An overlong encoding of an
+ * ASCII character, which encoding verification keeps out of text, gets that character's
+ * class.
+ */
+static bool
+utf8_char_is_word(pg_wchar cp)
+{
+    return bm25_cjk_classify(cp) != BM25_CJK_CLASS_SEP;
+}
+
+/*
  * bm25_next_char -- measure the character at `p` and classify it.
+ *
+ * This is the 'standard' tokenizer's rule. 'cjk' classifies through bm25_cjk_next_unit
+ * and never calls it.
  *
  * Returns its byte length, always >= 1 and never more than `remaining`, so a
  * caller stepping by the return value always advances (no infinite loop) and never
@@ -600,9 +650,14 @@ bm25_next_char(const char *p, int remaining, bool *is_word)
 {
     int clen = bm25_mblen_bounded(p, remaining);
 
-    /* A multibyte character is a word character by the rule above; a single byte
-     * defers to the byte predicate, which is the same test. */
-    *is_word = (clen > 1) ? true : bm25_is_word_byte((unsigned char) *p);
+    if (clen == 1)
+        *is_word = bm25_is_word_byte((unsigned char) *p);
+    else if (GetDatabaseEncoding() == PG_UTF8)
+        *is_word = utf8_char_is_word(utf8_to_unicode((const unsigned char *) p));
+    else
+        /* EUC_* and MULE_INTERNAL: no code point without pg_conversion, which a user can
+         * redirect, so every multibyte character stays a word character. */
+        *is_word = true;
     return clen;
 }
 
@@ -703,6 +758,7 @@ bm25_analyzer_config_from_opts(struct BM25Options *opts, BM25AnalyzerConfig *out
 {
     const char *language = bm25_opt_str(opts, opts->language_offset, "english");
     const char *stopwords = bm25_opt_str(opts, opts->stopwords_offset, "default");
+    const char *tokenizer = bm25_opt_str(opts, opts->tokenizer_offset, "standard");
 
     /* opts->analyzer_offset is ACCEPTED BUT NEVER CONSUMED -- not by this function
      * and not anywhere else in the tree. There is exactly one analyzer pipeline
@@ -716,16 +772,19 @@ bm25_analyzer_config_from_opts(struct BM25Options *opts, BM25AnalyzerConfig *out
      *
      * Since #148 HDL-07 the reserved-ness is ENFORCED rather than merely documented:
      * bm25_validate_analyzer (bm25_handler.c) rejects any value but "english" at
-     * DDL time, exactly as bm25_validate_tokenizer rejects any tokenizer but
-     * "standard". `WITH (analyzer = 'german')` used to be accepted, stem in english,
+     * DDL time, as bm25_validate_tokenizer rejects any tokenizer it does not know.
+     * `WITH (analyzer = 'german')` used to be accepted, stem in english,
      * and leave the fingerprint untouched so require_analyzer_match never fired --
      * a silently ignored knob with no observable trace anywhere. */
     memset(out, 0, sizeof(*out));
     strlcpy(out->language, language, BM25_STEMMER_NAME_LEN);
     out->stopwords = (strcmp(stopwords, "none") == 0)
         ? BM25_STOPWORDS_NONE : BM25_STOPWORDS_DEFAULT;
-    /* "standard" is the only tokenizer the reloption validator accepts (M3). */
-    out->tokenizer_type = BM25_TOKENIZER_STANDARD;
+    /* The validator admits only "standard" and "cjk", so anything but "cjk" is the
+     * default. This is the value every analysis site of the index runs with, and the
+     * one hashed into the fingerprint, so the two cannot disagree. */
+    out->tokenizer_type = (strcmp(tokenizer, "cjk") == 0)
+        ? BM25_TOKENIZER_CJK : BM25_TOKENIZER_STANDARD;
     bm25_analyzer_default_config(out);
 }
 
@@ -742,6 +801,8 @@ bm25_analyzer_config(Relation index, BM25AnalyzerConfig *out)
         memset(out, 0, sizeof(*out));
         strlcpy(out->language, "english", BM25_STEMMER_NAME_LEN);
         out->stopwords      = BM25_STOPWORDS_DEFAULT;
+        /* No reloptions at all, so no `tokenizer` either: the registered default. An
+         * index created WITH (tokenizer = 'cjk') always has rd_options. */
         out->tokenizer_type = BM25_TOKENIZER_STANDARD;
         bm25_analyzer_default_config(out);
         return;
@@ -1229,6 +1290,27 @@ bm25_analyzer_probe_hash(Oid dictoid)
     return h;
 }
 
+/*
+ * bm25_cjk_probe_cached -- component 8's value, computed once per backend.
+ *
+ * Cached with no invalidation, unlike component 7's per-dictionary cache: the probe
+ * reads no catalog, dictionary, collation or encoding state (bm25_cjk.c), so nothing
+ * a backend can observe changes its value short of loading a different binary.
+ */
+static uint32
+bm25_cjk_probe_cached(void)
+{
+    static bool     computed = false;
+    static uint32   value = 0;
+
+    if (!computed)
+    {
+        value = bm25_cjk_probe(BM25_CJK_REVISION);
+        computed = true;
+    }
+    return value;
+}
+
 uint32
 bm25_analyzer_fingerprint(const BM25AnalyzerConfig *cfg)
 {
@@ -1278,8 +1360,10 @@ bm25_analyzer_fingerprint(const BM25AnalyzerConfig *cfg)
      * What remains -- the encoding branch -- IS wanted, and is now recorded.
      *
      * Appended, never reordered: components 1-5 keep their positions, which is the
-     * on-disk order contract. Adding a component changes every fingerprint, so it can
-     * only ride with a revision bump, and it does. */
+     * on-disk order contract. Adding an UNCONDITIONAL component changes every
+     * fingerprint, so it can only ride with a revision bump, and this one did. A
+     * component that exists only under a non-default option (8, below) moves no
+     * existing fingerprint and needs no bump. */
     bm25_put_le32(le, (uint32) GetDatabaseEncoding());
     h = bm25_fnv1a(le, 4, h);
 
@@ -1288,6 +1372,21 @@ bm25_analyzer_fingerprint(const BM25AnalyzerConfig *cfg)
      * what environment. See bm25_analyzer_probe_hash. Appended; rode revision 6. */
     bm25_put_le32(le, bm25_analyzer_probe_hash(cfg->stem_dict_oid));
     h = bm25_fnv1a(le, 4, h);
+
+    /* 8. LE32(cjk probe) -- ONLY when the tokenizer is not 'standard'. Conditional so
+     * that a 'standard' index's fingerprint is computed by exactly the seven steps
+     * above and no existing index needs a REINDEX (t/038 pins those values). The value
+     * is bm25_cjk_probe(BM25_CJK_REVISION): the 'cjk' path's own revision plus a hash
+     * of what its character layer does, which component 7 cannot see because it probes
+     * the dictionary and the CJK path bypasses the dictionary. A later change to the
+     * 'cjk' output bumps BM25_CJK_REVISION and costs only 'cjk' indexes a REINDEX.
+     * Component 4 already distinguishes the tokenizers, so 8 only has to describe the
+     * one selected. */
+    if (cfg->tokenizer_type != BM25_TOKENIZER_STANDARD)
+    {
+        bm25_put_le32(le, bm25_cjk_probe_cached());
+        h = bm25_fnv1a(le, 4, h);
+    }
 
     return h;
 }

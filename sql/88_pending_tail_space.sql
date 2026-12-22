@@ -153,7 +153,7 @@ SELECT pending_ndocs AS pending_before FROM bm25_stats('gate_idx');
 -- literals track BM25_FORMAT_VERSION and must be bumped with it -- a stamped floor that
 -- is no longer ONE PAST this build passes the gate, and the case silently stops
 -- testing anything (the same trap sql/55 records for its own (C)/(D) literals).
-SELECT bm25_debug_stamp_version('gate_idx', 8, 9, 0);
+SELECT bm25_debug_stamp_version('gate_idx', 10, 11, 0);
 DO $$
 BEGIN
     INSERT INTO gate VALUES (2, 'gamma delta');
@@ -164,7 +164,7 @@ END $$;
 
 -- Restore a readable floor so the pending list can be read back. THIS is the
 -- assertion: unchanged means the refusal happened before any write.
-SELECT bm25_debug_stamp_version('gate_idx', 8, 5, 0);
+SELECT bm25_debug_stamp_version('gate_idx', 10, 5, 0);
 SELECT pending_ndocs AS pending_after_refused_insert FROM bm25_stats('gate_idx');
 -- ...and an ordinary insert still works once the floor is readable.
 INSERT INTO gate VALUES (3, 'epsilon zeta');

@@ -76,10 +76,10 @@ jobs:
         # `experimental` leg through its betas (issue #236), because a
         # pre-release can fail for its own bugs; it became a supported major
         # for the 1.0.1 release, before GA, so the PGDG packages for 19 could
-        # ship it. Until 19.0 reaches apt.postgresql.org's `main` this leg runs
-        # the release candidate from the `19` component (see the install step).
-        # A red 19 leg is a release blocker, not noise: if the candidate's
-        # own bug is the cause, that is reported upstream, not hidden here.
+        # ship it, running the release candidates from apt's numbered `19`
+        # component until 19.0 reached apt.postgresql.org's `main`. A red 19 leg
+        # is a release blocker, not noise: if PostgreSQL's own bug is the cause,
+        # that is reported upstream, not hidden here.
         # PG19 is ahead of 17/18 on several header-level changes this
         # extension tracks (dropped transitive includes, removed macros; the
         # list is in ARCHITECTURE.md's CI notes), so a file that compiles clean
@@ -283,8 +283,11 @@ jobs:
           #   batch.
           # 96 -> 97 (#305 XCUT-07, 2026-10-05): +1 in bm25_wand.c's cursor-open loop.
           # 97 -> 99 (2026-10-05 grind close: set to the post-batch count).
-          if [ "$n" -lt 99 ]; then
-            echo "::error::interrupt checks dropped to $n (floor 99, both forms) -- see ADR 0024, 0034, 0035, 0041, 0045, 0093 and issues #139, #145, #147, #184"
+          # 99 -> 100 (tokenizer = 'cjk'): +1 in analyze_cjk (bm25_tokenize.c), the
+          #   distance-based check a CJK run needs because, unlike a word run, it has
+          #   no length cap that bounds the per-run check's interval.
+          if [ "$n" -lt 100 ]; then
+            echo "::error::interrupt checks dropped to $n (floor 100, both forms) -- see ADR 0024, 0034, 0035, 0041, 0045, 0093 and issues #139, #145, #147, #184"
             exit 1
           fi
           # bm25_pending.c: three of its four checks are in the throttling form (issue
@@ -741,18 +744,14 @@ jobs:
       # The postgresql-server-dev-NN package ships the PostgreSQL::Test::*
       # Perl modules in its pgxs tree, so no source clone is needed.
       #
-      # The trailing `${{ matrix.pg }}` component (issue #236) is what makes
-      # PG19 installable at all: apt.postgresql.org carries a pre-GA major in
-      # its OWN numbered component, not in `main`. apt takes the newest 19
-      # package there unpinned, so this leg can move to a later candidate
-      # before hardening/asan's pinned pg_ver is bumped to match. It is
-      # a no-op for 17/18 -- both are released majors served from `main`, so
-      # `main 17`/`main 18` just point apt at one extra, redundant package
-      # index -- so one line covers every leg rather than forking this step per
-      # major. Drop this component once 19.0 lands in `main`.
+      # Every leg installs from `main` only. Through PG19's pre-GA period this
+      # line also named a numbered `${{ matrix.pg }}` component (issue #236),
+      # because apt.postgresql.org carries a pre-GA major in its OWN component;
+      # that was dropped once 19.0 reached `main`. A future pre-GA major leg
+      # needs it back.
       - name: Install PostgreSQL ${{ matrix.pg }} and dev headers
         run: |
-          sudo sh -c 'echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main ${{ matrix.pg }}" \
+          sudo sh -c 'echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
             > /etc/apt/sources.list.d/pgdg.list'
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
             | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
@@ -858,6 +857,27 @@ jobs:
              -x c src/bm25_phrase.c -o /tmp/bm25_phrase_selftest
           /tmp/bm25_phrase_selftest
 
+      # bm25_cjk.c is the character layer of tokenizer = 'cjk' (decode, width fold,
+      # classification, run segmentation) and reads no PostgreSQL state, so like the
+      # phrase matcher it carries its own main() behind -DBM25_CJK_SELFTEST. That is the
+      # only place every code point's class, all 94 fullwidth and 63 halfwidth mappings,
+      # every halfwidth letter+mark pair, and a length cut mid-character are checked;
+      # SQL reaches a few of them once the analyzer uses this file, and none of the
+      # bounds cases. Built with ASan and UBSan because "never reads past textlen" is
+      # only observable that way: the selftest hands every input over in an
+      # exactly-sized heap block, and one look-ahead byte too many changes no output.
+      # The extra warnings cover the selftest-only code, which the extension build
+      # never compiles. Checks count and report rather than assert; a failure exits 1.
+      - name: CJK classifier selftest (gating)
+        run: |
+          cc -DBM25_CJK_SELFTEST -O1 -g -Wall -Wextra -Wmissing-prototypes \
+             -Wdeclaration-after-statement -Werror \
+             -fsanitize=address,undefined -fno-sanitize-recover=all \
+             -I src \
+             -I "$(/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config --includedir-server)" \
+             -x c src/bm25_cjk.c -o /tmp/bm25_cjk_selftest
+          /tmp/bm25_cjk_selftest
+
       # Single gating step: pg_virtualenv spins a throwaway cluster, then
       # make installcheck runs both the SQL regression suites and the TAP tests
       # (t/*.pl) in one shot.  The PostgreSQL::Test modules come from the
@@ -919,15 +939,16 @@ jobs:
   # matters because nothing gates on it to justify hardening's 90-minute
   # budget.
   #
-  # All four bench/*.sh scripts run with their sizes turned DOWN from each
+  # All six bench/*.sh scripts run with their sizes turned DOWN from each
   # script's own defaults, via each script's own CLI arguments -- the scripts
   # themselves are untouched, so a real local run still exercises their true
-  # defaults. wand_vs_exhaustive.sh and wand_global_ub.sh take both corpus size
-  # and rep count as arguments, so both are cut here. decoupled_score_hash.sh and
+  # defaults. wand_vs_exhaustive.sh, wand_global_ub.sh and cjk_build_query.sh take
+  # both corpus size and rep count as arguments, so both are cut here. decoupled_score_hash.sh and
   # index_build.sh only expose rep count (their corpus size / scale sweep is
   # fixed in the script), so index_build.sh's 1M-doc cell still runs once --
   # that cell is the whole reason that script exists, and one rep of it still
-  # fits comfortably inside the timeout below.
+  # fits comfortably inside the timeout below. max_doc_append.sh keeps its
+  # default document size (the ceiling it measures) and runs one rep.
   #
   # CSVs go to an uploaded artifact, NOT into bench/baselines/: a shared,
   # noisy runner is exactly the untrustworthy source bench/README.md says not
@@ -960,7 +981,7 @@ jobs:
 
       # Same initdb/start shape as the hardening/folding-collation/asan/macos
       # jobs above, split into its own step (rather than folded into the
-      # benchmark step) because PGDATA/PGPORT/PATH need to survive into three
+      # benchmark step) because PGDATA/PGPORT/PATH need to survive into several
       # separate later steps -- GITHUB_ENV is what carries them across steps;
       # a plain shell `export` here would not.
       - name: Start cluster
@@ -976,7 +997,7 @@ jobs:
             echo "PGPORT=$PGPORT"
           } >> "$GITHUB_ENV"
 
-      # Each script creates and drops its own throwaway database, so all four
+      # Each script creates and drops its own throwaway database, so all five
       # can run back to back against the one cluster started above. Each gets
       # its own step, and 'continue-on-error: true' at STEP level (the
       # per-step counterpart to the job-level setting above), so a failure in
@@ -1016,6 +1037,24 @@ jobs:
           mkdir -p bench-out
           ./bench/wand_global_ub.sh 2000 1 > bench-out/wand_global_ub.csv
 
+      # The cluster above is initdb'd -E UTF8, which tokenizer = 'cjk' requires; the
+      # script creates its own UTF8 database regardless.
+      - name: Benchmark -- CJK tokenizer build and query (report-only, scaled down)
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p bench-out
+          ./bench/cjk_build_query.sh 2000 1 > bench-out/cjk_build_query.csv
+
+      # One rep at the real ceiling: the document size is the point of the script,
+      # and one maximal append of each shape takes about a second.
+      - name: Benchmark -- maximal document append (report-only, one rep)
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p bench-out
+          ./bench/max_doc_append.sh 1 > bench-out/max_doc_append.csv
+
       - name: Stop cluster
         if: always()
         run: |
@@ -1031,7 +1070,8 @@ jobs:
         if: always()
         run: |
           bash ci/check_bench_csvs.sh bench-out wand_vs_exhaustive.csv \
-            decoupled_score_hash.csv index_build.csv wand_global_ub.csv
+            decoupled_score_hash.csv index_build.csv wand_global_ub.csv \
+            cjk_build_query.csv max_doc_append.csv
 
       - name: Upload benchmark CSVs
         if: always()
@@ -1055,13 +1095,12 @@ jobs:
   # ships; the cache key carries it, so a bump is a one-time source build.
   #
   # PG19 joined as a supported major before GA (pgx-bm25#2), which retires the
-  # #309 D28 residual (no cassert run on a pre-release). Its leg runs the newest
-  # pre-release tarball, 19rc2; bump it to "19.0" at GA. A pre-release can assert
-  # on ITS OWN bugs: if this leg does, that is reported upstream, not worked
-  # around here or demoted to non-gating. pg_ver is only ever spliced into the
-  # tarball URL, the unpacked directory name and the cache key, all of which
-  # follow the release's own spelling, so a dotless "19rc2" needs no special
-  # case.
+  # #309 D28 residual (no cassert run on a pre-release); its leg ran the 19rc2
+  # tarball until 19.0 shipped. If a leg asserts on PostgreSQL's OWN bug, that is
+  # reported upstream, not worked around here or demoted to non-gating. pg_ver is
+  # only ever spliced into the tarball URL, the unpacked directory name and the
+  # cache key, all of which follow the release's own spelling, so a pre-release
+  # spelling such as "19rc2" needs no special case.
   #
   # WAL CONSISTENCY (#309 CI-01). Every bm25 page write is Generic WAL, whose rmgr
   # has a mask function, so wal_consistency_checking makes REDO compare each page
@@ -1092,7 +1131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_ver: ["17.11", "18.6", "19rc2"]
+        pg_ver: ["17.12", "18.7", "19.0"]
     env:
       PG_VER: ${{ matrix.pg_ver }}
       PG_PREFIX: ${{ github.workspace }}/pg-cassert
@@ -1369,7 +1408,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_ver: ["17.11", "18.6", "19rc2"]
+        pg_ver: ["17.12", "18.7", "19.0"]
     env:
       PG_VER: ${{ matrix.pg_ver }}
       PG_PREFIX: ${{ github.workspace }}/pg-cassert

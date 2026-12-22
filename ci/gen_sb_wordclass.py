@@ -8,7 +8,9 @@ encoding a high byte is a whole character, so the answer has to come from the
 ENCODING: which character the byte is, and whether that character is a letter
 or digit. This script computes that answer once, offline, and writes it out as
 fixed C data, so the analyzer's run splitting stays a pure function of the
-database encoding -- which the analyzer fingerprint already records.
+database encoding -- which the analyzer fingerprint already records. In a UTF-8
+database src/bm25_cjk.c decides U+0080-U+00FF, with ranges that restate the LATIN1
+table (ADR 0130); t/026 fails if the two differ.
 
 Why generated fixed data rather than a runtime lookup (ADR 0077's determinism
 goal, kept):
@@ -180,6 +182,7 @@ def generate(pg):
     w(' * whole character (issue #295). One bit per byte: set = the character is a letter or')
     w(' * digit (a word byte), clear = a separator, including every byte the encoding leaves')
     w(' * unmapped. ASCII (0x00-0x7F) is not covered here; the analyzer classifies it itself.')
+    w(' * bm25_cjk.c restates the LATIN1 table for U+0080-U+00FF in a UTF-8 database (ADR 0130).')
     w(' *')
     w(' * PINNED, deliberately: generated from PostgreSQL %s\'s conversion maps' % pgver)
     w(' * (src/backend/utils/mb/Unicode/<enc>_to_utf8.map; LATIN1 is the identity) and its')

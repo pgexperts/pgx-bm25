@@ -20,6 +20,17 @@
  * query is scan-constant while this function runs per projected row. Only the FIELD text,
  * which differs per row, is analyzed on every call.
  *
+ * FIELD TOKEN LIMIT (#382, #399): the field argument is any text expression, so no ingest
+ * ceiling bounds it. It is highlighted from its first BM25_SNIPPET_FIELD_TOKEN_LIMIT
+ * (65,535) tokens. That is a per-call COST bound: this runs once per returned row, and
+ * when the cap followed the document ceiling (ADR 0133) a row's analysis grew sixteenfold
+ * with it. So a stored column of an indexed document is no longer always covered whole --
+ * one longer than the limit is highlighted from its start, and a row whose only hits lie
+ * past the limit gets NULL, as a row with no hits does.
+ * Past the limit nothing is a hit, and nothing is raised: refusing would fail a whole
+ * query over one long value that is only being displayed. The excerpt's context is still
+ * cut from the whole field, so an occurrence past the limit can show in it unmarked.
+ *
  * QUERY-TREE SCOPE (#308 TEXT-04, decision D17): any jsonb tree highlights, not only a
  * single MATCH/TERM leaf. See snippet_build_query_set for what each leaf contributes and
  * where the approximation to the scorer's matcher lies.
@@ -27,12 +38,17 @@
  * SCAN-RESIDENT CONTRACT: sources the query terms + analyzer config from the active
  * scored scan registry via bm25_sole_scored_scan(), which ERRORs if another registered
  * scan could still be genuinely concurrent (unlike bm25_score(ctid)/bm25_score_key,
- * snippet carries no row identity to pick the right one). Outside a running bm25 index
- * scan there is no registered scan and this returns SQL NULL -- the same documented
- * "only works under the bm25 index scan" limitation as the other accessors.
+ * snippet carries no row identity to pick the right one). Only a SCORING scan registers --
+ * one ordered by `col &@@ q` -- because that is where the analyzer config and the query
+ * this function needs are captured (bm25_gettuple). A bare `col @@@ q` filter scan, a
+ * sequential scan, or no scan at all leaves nothing registered, and this returns SQL NULL:
+ * the same documented limitation as bm25_score, by design and not an error (#399), since
+ * raising would break every caller that projects a snippet over rows another plan
+ * produced.
  *
  * NULL semantics (all return SQL NULL, matching D11 / the drop-NULL-snippets convention):
- * NULL field; NULL max_num_chars; no active scan; empty query; ZERO hits in the field.
+ * NULL field; NULL max_num_chars; no scoring scan; empty query; ZERO hits in the field
+ * (a hit only past the field token limit counts as none).
  * max_num_chars <= 0 is a trust-boundary ERROR (a caller-supplied budget must be
  * positive). A NULL start_tag/end_tag takes the '<mark>'/'</mark>' default and a NULL
  * escape takes true, so those never yield NULL.
@@ -59,18 +75,32 @@
  *
  * UTF-8 SAFETY: hit spans are analyzer word-run edges, and a run edge is always a
  * character boundary because bm25_analyze advances by whole characters (bm25_next_char).
- * That conclusion is unchanged from the ASCII-only tokenizer but the REASON inverted: a
- * multibyte character used to be a separator and so could never be inside a run, whereas
- * now it is a word character and routinely is -- the edges are safe because the split
- * measures characters, not because runs are ASCII (ADR 0046). Only the context-EXPANSION
+ * That conclusion is unchanged from the ASCII-only tokenizer but the REASON inverted:
+ * every multibyte character used to be a separator and so could never be inside a run,
+ * whereas now most are word characters and routinely are -- the edges are safe because the
+ * split measures characters, not because runs are ASCII (ADR 0046). Only the context-EXPANSION
  * step can land mid-character; snap_left/snap_right walk off any continuation byte
  * (the 10xxxxxx test, applied only in a multibyte encoding) so a snapped edge is always
  * a char boundary.
+ *
+ * TOKENIZER = 'cjk' (R31 of the CJK design). Two things differ, and only these. Hit
+ * spans can now OVERLAP -- adjacent bigrams share a character -- so hits inside the
+ * chosen window that overlap or abut are wrapped as ONE marked span when the excerpt is
+ * emitted. The window itself is still chosen over the unmerged hits: merging first would
+ * turn a long run of repeated bigram hits into a single span of unbounded length, which
+ * the "a lone hit is emitted whole" rule would then print in full past max_num_chars.
+ * Under 'standard' the emit-time merge never fires, since two hits are either the same
+ * run (collapsed on entry) or separated by at least one separator byte. And the excerpt
+ * may be cut between any two units that are not both WORD class (snap_cjk), except before a
+ * combining voiced mark, so unspaced CJK text gets context instead of collapsing to the
+ * hit. A cjk edge is still a character boundary: it is a bm25_cjk_next_unit boundary, which only ever sits between
+ * whole UTF-8 sequences.
  */
 
 #include "postgres.h"
 
 #include "bm25.h"
+#include "bm25_cjk.h"           /* bm25_cjk_next_unit: the 'cjk' excerpt edge rule */
 #include "bm25_query.h"         /* BM25Query, bm25_glob_match: the TEXT-04 hit set */
 #include "mb/pg_wchar.h"
 #include "lib/stringinfo.h"
@@ -86,9 +116,14 @@
  * word-boundary snapping -- indexes bytes. Deriving one from the other on demand would be
  * a rescan of the field per comparison inside an O(nhits^2) window loop.
  *
- * Hits are produced in analyzer token order over non-overlapping source runs, so BOTH
- * edges are monotonically non-decreasing across the array -- the property snippet_hit_charpos
- * relies on to resolve every edge in a single forward pass.
+ * Hits are produced in analyzer token order, and a token whose span is identical to the
+ * previous hit's (several lexemes of one run) is dropped, so the array holds one entry per
+ * distinct span with starts strictly increasing and ends non-decreasing. Under 'standard'
+ * the spans are also disjoint; under 'cjk' consecutive bigram hits of one run OVERLAP by a
+ * unit, and a bigram hit can abut a hit in the next run. Monotone starts and monotone ends
+ * are what snippet_hit_charpos needs to resolve every edge in one forward pass, and what
+ * the window loop needs for hits[j].cend - hits[i].cstart to be the span of hits i..j.
+ * Overlap is resolved only when the excerpt is emitted (see the emit loop).
  */
 typedef struct SnippetHit
 {
@@ -108,9 +143,13 @@ typedef struct SnippetHit
  * too (TEXT-06), and continuing this walk is the cheapest place to get it. O(flen + nhits)
  * rather than the O(flen*nhits) a per-edge pg_mbstrlen_with_len would cost.
  *
- * Correct only because hit edges are non-decreasing (see SnippetHit). If that were ever
- * violated the affected edge would receive the previous edge's count -- a slightly wrong
- * budget, never an out-of-range read -- because the inner loops only ever advance.
+ * Starts and ends are resolved by two independent cursors over the same walk, because
+ * under 'cjk' a hit can start before the previous one ends: interleaving them per hit
+ * (start, end, next start) would have walked past the next start already. Each cursor is
+ * correct because its own edge sequence is non-decreasing (see SnippetHit). If that were
+ * ever violated the cursor would stall on the out-of-order edge and it and every later edge
+ * of that kind would receive a later boundary's count -- a wrong budget, never an
+ * out-of-range read -- because the walk only ever advances.
  *
  * In a single-byte encoding the character length is identically 1, so cstart==start and
  * cend==end and every character computation below collapses to byte arithmetic. That is
@@ -122,28 +161,27 @@ snippet_hit_charpos(const char *text, int textlen, SnippetHit *hits, int nhits)
 {
     int b = 0;                  /* byte cursor */
     int c = 0;                  /* characters strictly before byte b */
-    int h;
+    int s = 0;                  /* next hit whose cstart is unresolved */
+    int e = 0;                  /* next hit whose cend is unresolved */
 
-    for (h = 0; h < nhits; h++)
+    for (;;)
     {
-        while (b < hits[h].start && b < textlen)
-        {
-            b += bm25_mblen_bounded(text + b, textlen - b);
-            c++;
-        }
-        hits[h].cstart = c;
-        while (b < hits[h].end && b < textlen)
-        {
-            b += bm25_mblen_bounded(text + b, textlen - b);
-            c++;
-        }
-        hits[h].cend = c;
-    }
-    while (b < textlen)
-    {
+        /* An edge is resolved at the first character boundary at or past it; hit edges
+         * are always boundaries, so that is the edge itself. */
+        while (s < nhits && hits[s].start <= b)
+            hits[s++].cstart = c;
+        while (e < nhits && hits[e].end <= b)
+            hits[e++].cend = c;
+        if (b >= textlen)
+            break;
         b += bm25_mblen_bounded(text + b, textlen - b);
         c++;
     }
+    /* Unreachable for spans inside the field; kept so no edge is left uninitialized. */
+    while (s < nhits)
+        hits[s++].cstart = c;
+    while (e < nhits)
+        hits[e++].cend = c;
     return c;
 }
 
@@ -254,6 +292,7 @@ typedef struct SnippetQuerySet
     int         captoks;
     BM25Token  *wild;
     int         nwild;
+    int         budget;         /* tokens the tree's remaining leaves may emit */
 } SnippetQuerySet;
 
 static void
@@ -282,14 +321,18 @@ snippet_add_tokens(SnippetQuerySet *qs, const BM25Token *t, int n)
  * leaf->negated, without depending on flatten having run. Highlighting a term the query
  * EXCLUDES would mark text the row was returned despite, not because of.
  *
- * MATCH, TERM and PHRASE text goes through bm25_analyze under the scan's qcfg, the call
- * the exhaustive scorer makes per leaf (bm25_scan_rank.c), so each stems identically.
+ * MATCH, TERM and PHRASE text goes through bm25_analyze_query_budget under the scan's
+ * qcfg, the call the exhaustive scorer makes per leaf (bm25_scan_rank.c), so each stems
+ * identically. The scorer charges these leaves and the must_not ones to a budget of the
+ * same size, so a tree the scan accepted cannot run out here (#382).
  * A phrase contributes its terms wherever they occur in the field, not only the
  * occurrences that form the phrase -- the same rule the text-syntax "..." path has always
  * had, since it too reaches here as the analyzed terms of so->qterm.
  *
- * WILDCARD keeps its pattern, folded by bm25_fold_term exactly as
- * bm25_dict_expand_wildcard folds it, and snippet_is_hit globs it against each FIELD
+ * WILDCARD keeps its pattern, folded by bm25_wildcard_fold_pattern exactly as
+ * bm25_dict_expand_wildcard folds it (the width fold too, under tokenizer = 'cjk'), but
+ * without the expander's impossible-pattern ERROR, which the scan has already passed
+ * by the time a snippet is asked for; snippet_is_hit globs it against each FIELD
  * token. That stands in for the scan's dictionary expansion without capturing it (D17:
  * bm25_scan_rank.c is unchanged): the field is analyzed with the index's own analyzer,
  * so its tokens are the dictionary bytes the row was indexed under, and a glob match on
@@ -319,7 +362,8 @@ snippet_add_leaves(BM25ScanOpaque so, const BM25Query *node, SnippetQuerySet *qs
             if (node->textlen > 0)
             {
                 BM25Token *t;
-                int        n = bm25_analyze(&so->qcfg, node->text, node->textlen, &t);
+                int        n = bm25_analyze_query_budget(&so->qcfg, node->text,
+                                                         node->textlen, &qs->budget, &t);
 
                 snippet_add_tokens(qs, t, n);
             }
@@ -329,8 +373,9 @@ snippet_add_leaves(BM25ScanOpaque so, const BM25Query *node, SnippetQuerySet *qs
                 int foldlen;
 
                 Assert(qs->nwild < BM25_QUERY_MAX_LEAVES);  /* checked: parse_leaf caps total leaves */
-                qs->wild[qs->nwild].ptr = bm25_fold_term(node->text, node->textlen,
-                                                         &foldlen);
+                qs->wild[qs->nwild].ptr = bm25_wildcard_fold_pattern(&so->qcfg, node->text,
+                                                                     node->textlen, false,
+                                                                     &foldlen);
                 qs->wild[qs->nwild].len = foldlen;
                 qs->nwild++;
             }
@@ -358,9 +403,9 @@ snippet_add_leaves(BM25ScanOpaque so, const BM25Query *node, SnippetQuerySet *qs
  * so->qterm, and walking the tree analyzes the same bytes, so the two agree.
  *
  * Sorted with bm25_token_cmp so the per-field-token probe is a bsearch (XCUT-06 #305):
- * a plain-text query has no term cap, and the linear probe this replaced made the hit loop
- * O(field tokens x query tokens), seconds per row at 40k query terms. Duplicates are left
- * in; bsearch is indifferent to them.
+ * a plain-text query may hold BM25_MAX_QUERY_TOKENS terms, and the linear probe this
+ * replaced made the hit loop O(field tokens x query tokens), seconds per row at 40k query
+ * terms. Duplicates are left in; bsearch is indifferent to them.
  *
  * Allocates in so->scanctx, so the set shares qterm/qtree's lifetime and is freed by the
  * MemoryContextReset in bm25_rescan.
@@ -372,13 +417,14 @@ snippet_build_query_set(BM25ScanOpaque so)
     SnippetQuerySet qs;
 
     memset(&qs, 0, sizeof(qs));
+    qs.budget = BM25_MAX_QUERY_TOKENS;
     if (so->qtree != NULL)
     {
         qs.wild = (BM25Token *) palloc(sizeof(BM25Token) * BM25_QUERY_MAX_LEAVES);
         snippet_add_leaves(so, so->qtree, &qs);
     }
     else if (so->qterm != NULL && so->qtermlen > 0)
-        qs.ntoks = bm25_analyze(&so->qcfg, so->qterm, so->qtermlen, &qs.toks);
+        qs.ntoks = bm25_analyze_query(&so->qcfg, so->qterm, so->qtermlen, &qs.toks);
 
     /* n == 0 guard: qsort/bsearch with a NULL base is undefined even at count 0. */
     if (qs.ntoks > 1)
@@ -421,9 +467,14 @@ snippet_is_hit(const BM25Token *tok, const BM25ScanOpaque so)
  * they keep walking while BOTH neighbouring bytes are word bytes, i.e. while off is not
  * a boundary, and stop at the first boundary (or at the hit edge, whichever comes first).
  *
- * The test itself is bm25_is_word_byte -- the analyzer's own predicate, deliberately not
- * a second ASCII test written out here. This decides where an excerpt may be cut, so it
- * has to agree with the tokenizer about where words end or the excerpt shows a fragment.
+ * The test itself is bm25_is_word_byte -- the analyzer's own byte predicate, deliberately
+ * not a second ASCII test written out here. This decides where an excerpt may be cut, so
+ * every byte the tokenizer keeps inside a word must be a word byte here too, or the
+ * excerpt shows a fragment. The converse is not required, and in UTF-8 does not hold: the
+ * tokenizer separates at non-ASCII punctuation (#375), whose bytes are still word bytes
+ * here. The cost is context, never a fragment: an edge that lands in "word<dash>dash"
+ * drops both words, and unspaced CJK text collapses to the hit although its punctuation
+ * now ends the hit.
  * When multibyte characters became word characters (ADR 0046), the previous local test
  * (`!IS_HIGHBIT_SET(c) && isalnum(c)`) began reporting every byte of an accented word as
  * a separator, which would have allowed an excerpt to start partway into one.
@@ -435,6 +486,10 @@ snippet_is_hit(const BM25Token *tok, const BM25ScanOpaque so)
  * table bm25_is_word_byte consults there (#295) is a character test with no interior to
  * mistake. The continuation-byte nudges below still do the separate job of landing the
  * final edge on a character boundary.
+ *
+ * This is the 'standard' rule only. Under tokenizer = 'cjk' the edges follow the
+ * analyzer's unit classes instead (snap_cjk, below), which is the one place the snippet
+ * edge test is not bm25_is_word_byte alone.
  */
 
 /*
@@ -502,7 +557,8 @@ snap_left(const char *text, int hit_start, int lower_bound)
      *
      * In a UTF-8 database the loop body itself is currently unreachable (the snap loop
      * above stops only on a non-word byte, the hit edge or the budget floor, and every
-     * high byte is a word byte there, so none of those is a continuation byte). It is
+     * high byte is a word BYTE there, punctuation included, so none of those is a
+     * continuation byte). It is
      * kept as the mb-guard for the moment someone narrows or widens the word test, which
      * the bottom of this file explicitly contemplates. */
     while (p < hit_start && GetDatabaseEncoding() == PG_UTF8 &&
@@ -544,6 +600,109 @@ snap_right(const char *text, int textlen, int hit_end, int upper_bound)
            (((unsigned char) text[p]) & 0xC0) == 0x80)
         p--;
     return p;
+}
+
+/*
+ * cjk_unit_continues -- whether a unit belongs to the character before it: a combining
+ * voiced or semi-voiced mark.
+ *
+ * The analyzer gives such a mark a unit of its own, which is right for terms and wrong
+ * for display: an edge there shows a mark with no base, or a base without its mark. cp is
+ * the FOLDED code point, so a halfwidth mark that composed with nothing counts too.
+ * Variation selectors need no rule here: after a CJK or SEP character one is part of that
+ * character's unit (past BM25_CJK_MAX_SELECTORS, which no real text reaches, a WORD run of
+ * its own), and after a WORD character it is inside a WORD run. Excerpt edges
+ * only; the classifier and the stored terms do not know this rule, so changing it needs no
+ * BM25_CJK_REVISION bump.
+ */
+static bool
+cjk_unit_continues(uint32 cp)
+{
+    return cp == 0x3099 || cp == 0x309A;
+}
+
+/*
+ * snap_cjk -- both excerpt edges under tokenizer = 'cjk' (R31(b) of the CJK design), in
+ * place of snap_left/snap_right.
+ *
+ * Under 'standard' an unspaced CJK paragraph is one run of word bytes, so the byte rule
+ * above pulls both edges back to the hit and the excerpt is the hit alone. Under 'cjk' the
+ * analyzer cuts text into units (bm25_cjk_next_unit: one character after the width fold,
+ * or a halfwidth katakana letter and the voiced mark it composed with, with the variation
+ * selectors that follow) of three classes,
+ * and the rule follows it: a unit boundary b may be an edge unless the units on BOTH
+ * sides are WORD, i.e. unless b is strictly inside a WORD run, or unless the unit after b
+ * continues the one before it (cjk_unit_continues, #377). Between two CJK units,
+ * beside a separator, and between a WORD and a CJK unit (a run boundary) are all
+ * allowed; 0 and textlen always are. Inside a WORD run the landing points are the ones
+ * the byte rule gives -- the left edge on the first unit after the partial word, the
+ * right edge on the partial word's first unit -- so ASCII context reads the same under
+ * either tokenizer.
+ *
+ * Units, not characters: a composed halfwidth pair is one folded character (R5), and
+ * cutting between its letter and its mark would show the letter without its voicing.
+ * The budget is unaffected -- it was settled in original characters before this runs --
+ * because both edges only move inward from the bounds handed in: estart is the first
+ * allowed boundary at or after lower (capped at core_start), eend the last one at or
+ * before upper (floored at core_end). core_start and core_end are themselves unit
+ * boundaries, and a WORD hit is a whole, maximal run. They hold whatever follows them: a
+ * bigram hit can begin on a mark or end just before one, and then a mark is stranded at
+ * that edge when the budget has no room for the other half of the pair.
+ *
+ * Unit boundaries depend on what precedes them (a mark composes with the letter before
+ * it), so the walk runs forward from byte 0 and stops once it passes upper. That is the
+ * same O(flen) forward walk snippet_hit_charpos and snippet_char_to_byte already make.
+ * A character that overruns textlen (-1) ends the walk with the hit edges kept;
+ * snippet_hit_charpos has already raised core's error for one, so that branch is only a
+ * bound on the read.
+ */
+static void
+snap_cjk(const char *text, int textlen, int core_start, int core_end,
+         int lower, int upper, int *estart, int *eend)
+{
+    BM25CjkClass    prev_cls = BM25_CJK_CLASS_SEP;     /* overwritten before it is read */
+    bool            have_start = false;
+    int             b = 0;
+
+    Assert(lower <= core_start && core_start <= core_end && core_end <= upper);  /* checked: bm25_snippet's bounds */
+    *estart = core_start;
+    *eend = core_end;
+
+    while (b <= upper)
+    {
+        BM25CjkUnit u;
+        int         n;
+
+        if (b >= textlen)
+        {
+            /* End of field: a boundary, and within budget since b <= upper. */
+            if (b >= core_end)
+                *eend = b;
+            break;
+        }
+        n = bm25_cjk_next_unit(text, textlen, b, &u);
+        /* unreachable: through SQL. The caller ran snippet_hit_charpos over this whole
+         * field a moment earlier, and bm25_mblen_bounded raises on a character that
+         * overruns textlen, so a truncated unit never gets here. (Analysis alone does not
+         * show that: it may have stopped at the token limit.) Kept as the bound on the
+         * read that the function's contract promises. */
+        if (n < 0)
+            break;
+        if (b == 0 ||
+            ((prev_cls != BM25_CJK_CLASS_WORD || u.cls != BM25_CJK_CLASS_WORD) &&
+             !cjk_unit_continues(u.cp)))
+        {
+            if (!have_start && b >= lower)
+            {
+                *estart = Min(b, core_start);
+                have_start = true;
+            }
+            if (b >= core_end)
+                *eend = b;
+        }
+        prev_cls = u.cls;
+        b += n;
+    }
 }
 
 /*
@@ -691,19 +850,24 @@ bm25_snippet(PG_FUNCTION_ARGS)
         PG_RETURN_NULL();
 
     /* Analyze the field VALUE with the same config; each token carries src_off/src_len
-     * (D10) -- the original-text byte span we highlight. */
-    nf = bm25_analyze(&so->qcfg, ftext, flen, &ftoks);
+     * (D10) -- the original-text byte span we highlight. An over-limit field is used up to
+     * the limit, not refused (FIELD TOKEN LIMIT above). */
+    nf = bm25_analyze_limited(&so->qcfg, ftext, flen, BM25_SNIPPET_FIELD_TOKEN_LIMIT, &ftoks);
+    if (nf < 0)
+        nf = BM25_SNIPPET_FIELD_TOKEN_LIMIT;
     if (nf == 0)
         PG_RETURN_NULL();
 
     /* Mark hits. Multiple field tokens can share one source run (compound splitter) and
      * therefore one (src_off,src_len); collapse consecutive identical spans so the run is
-     * wrapped once, not once per lexeme. Tokens with src_off < 0 (synthetic) are skipped.
-     * Hits are appended in token order, so hits[].start is non-decreasing.
+     * counted and wrapped once, not once per lexeme. Overlapping and abutting hits under
+     * 'cjk' are deliberately KEPT apart here (R31(a)): the window below counts and bounds
+     * the unmerged hits, and only the emit loop merges them. Tokens with src_off < 0
+     * (synthetic) are skipped.
      *
-     * Cancellable per field token (XCUT-06 #305): nf is the token count of an unbounded
-     * caller-supplied value, and each probe is a bsearch plus up to
-     * BM25_QUERY_MAX_LEAVES globs. No lock or buffer is held here. */
+     * Cancellable per field token (XCUT-06 #305): nf can reach BM25_SNIPPET_FIELD_TOKEN_LIMIT, and
+     * each probe is a bsearch plus up to BM25_QUERY_MAX_LEAVES globs. No lock or buffer is
+     * held here. */
     hits = (SnippetHit *) palloc(sizeof(SnippetHit) * nf);
     for (i = 0; i < nf; i++)
     {
@@ -719,6 +883,8 @@ bm25_snippet(PG_FUNCTION_ARGS)
         he = ftoks[i].src_off + ftoks[i].src_len;
         if (nhits > 0 && hits[nhits - 1].start == hs && hits[nhits - 1].end == he)
             continue;                           /* same run as previous lexeme */
+        /* bm25_analyze emits runs, and the bigrams within a run, in source order. */
+        Assert(nhits == 0 || (hs > hits[nhits - 1].start && he >= hits[nhits - 1].end));  /* checked: bm25_analyze */
         hits[nhits].start = hs;
         hits[nhits].end   = he;
         nhits++;
@@ -740,6 +906,14 @@ bm25_snippet(PG_FUNCTION_ARGS)
      * text consumed, so '&' spends one unit whether it emits one byte or five. A single hit
      * longer than max_chars still yields a one-hit window (its span exceeds the budget but
      * we always emit at least the hit -- see the emit clamp below).
+     *
+     * The hits counted here are UNMERGED (R31(a)/(c)), so under 'cjk' a run of overlapping
+     * bigram hits is several hits and the window bounds it like any other group: the only
+     * window that can exceed max_chars is a one-hit window, and one hit is one analyzer
+     * token -- a bigram (with at most BM25_CJK_MAX_SELECTORS selectors after each
+     * character), or a WORD run the term cap bounds. Ranking by hit count also means
+     * a whole matched run, which contributes one hit per bigram, outranks scattered
+     * fragments of it in the same budget.
      */
     {
         int j = 0;
@@ -770,7 +944,8 @@ bm25_snippet(PG_FUNCTION_ARGS)
 
     /*
      * Excerpt bounds. Core span [hits[best_i].start, hits[best_j].end) always emits (even
-     * if it alone exceeds max_chars -- a single over-long hit word is emitted whole, D11).
+     * if it alone exceeds max_chars -- a single over-long hit token is emitted whole, D11;
+     * a multi-hit core fits by construction of the window above).
      * Distribute the REMAINING budget as surrounding context, snapped outward to word
      * boundaries on whole-character steps (mb-guard). If the core already fills/overflows
      * the budget, no context is added.
@@ -842,8 +1017,13 @@ bm25_snippet(PG_FUNCTION_ARGS)
          * words and lands the edge on a word + UTF-8 char boundary (mb-guard, D10). Both
          * only ever move the edge INWARD from the bound handed to them, so the character
          * budget computed above survives the snapping. */
-        estart = snap_left(ftext, core_start, lower);
-        eend   = snap_right(ftext, flen, core_end, upper);
+        if (so->qcfg.tokenizer_type == BM25_TOKENIZER_CJK)
+            snap_cjk(ftext, flen, core_start, core_end, lower, upper, &estart, &eend);
+        else
+        {
+            estart = snap_left(ftext, core_start, lower);
+            eend   = snap_right(ftext, flen, core_end, upper);
+        }
 
         initStringInfo(&out);
 
@@ -851,18 +1031,37 @@ bm25_snippet(PG_FUNCTION_ARGS)
         if (estart > 0)
             snippet_append_ellipsis(&out);
 
-        /* Emit [estart, eend) with tags around each in-window hit span. Every byte that
-         * came from the FIELD goes through snippet_append_text, while the caller's TAGS are
-         * appended verbatim, because they are markup by contract. Casing and punctuation
-         * are still preserved; escaping only rewrites the five HTML metacharacters.
+        /* Emit [estart, eend) with tags around each in-window hit span. Hits of the window
+         * that overlap or abut are wrapped as ONE span (R31(a)): under 'cjk' the bigrams of
+         * one run share a unit, and tagging each would nest tags or emit a row of fragments.
+         * Only hits best_i..best_j take part, so a merged span lies inside the core and thus
+         * inside [estart, eend): the merge can never widen what the window chose. A bigram hit
+         * outside the window that OVERLAPS it cannot show as unmarked context: it extends
+         * the core by one unit, and if that unit fit the budget the window loop would have
+         * taken the hit. One that does NOT overlap the core (abutting it, or a few units
+         * away) can: R31(b) lets an edge fall between a bigram's two units, so its first
+         * unit may appear unmarked when the budget stops one unit short of taking it.
+         * (Bigrams past the field token limit are not hits at all, so a run the limit cuts
+         * is marked only up to there.)
+         * Under 'standard' consecutive hits are at least one byte apart and edges never cut
+         * a word, so every span is wrapped alone as before.
+         *
+         * Every byte that came from the FIELD goes through snippet_append_text, while the
+         * caller's TAGS are appended verbatim, because they are markup by contract. Casing
+         * and punctuation are still preserved; escaping only rewrites the five HTML
+         * metacharacters.
          *
          * Routing the HIT span through the escaper too is defence in depth and does nothing
-         * today: a hit is a whole analyzer word run, and bm25_is_word_byte admits only
-         * ASCII alnum bytes and high-bit bytes (all of them in a multibyte or SQL_ASCII
-         * database, the encoding's letters and digits in a single-byte one), so none of
-         * the five ASCII metacharacters can fall inside one. It is written this way so that widening
-         * the word-character predicate -- admitting the apostrophe in "don't", say -- cannot
-         * silently open an escaping hole in a path nobody re-examined. */
+         * today. Under 'standard' a hit is a whole analyzer word run, and the only ASCII
+         * bytes bm25_is_word_byte admits to one are letters and digits. Under
+         * 'cjk' a hit is a WORD run, a bigram or a lone CJK character, and the merge above
+         * joins only hits that overlap or abut, so no separator ends up inside a merged
+         * span; ASCII punctuation, fullwidth forms included (they fold to ASCII before
+         * they are classified), is always a separator. So none of the five ASCII
+         * metacharacters can fall inside a hit under either tokenizer. It is written this
+         * way so that widening the word-character predicate -- admitting the apostrophe in
+         * "don't", say -- cannot silently open an escaping hole in a path nobody
+         * re-examined. */
         {
             int cursor = estart;
 
@@ -871,7 +1070,12 @@ bm25_snippet(PG_FUNCTION_ARGS)
                 int hstart = hits[h].start;
                 int hend   = hits[h].end;
 
-                if (hstart < cursor)            /* defensive: overlapping/adjacent spans */
+                while (h < best_j && hits[h + 1].start <= hend)
+                {
+                    h++;
+                    hend = Max(hend, hits[h].end);
+                }
+                if (hstart < cursor)            /* defensive: spans are merged just above */
                     hstart = cursor;
                 if (hstart >= hend)             /* fully consumed by the previous span */
                     continue;

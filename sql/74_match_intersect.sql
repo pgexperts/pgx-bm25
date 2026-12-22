@@ -98,15 +98,15 @@ RESET enable_indexscan;
 RESET enable_seqscan;
 
 -- ---------------------------------------------------------------- interruptible
--- 800k tokens per side, all-miss: ~375 ms of real work after the fix, against a 1 ms
--- timeout -- a ~375x margin, and the margin only widens on a slower CI runner. Pre-fix
--- this same call ran for minutes and the timeout was honored only once the loop had
+-- 800k document tokens against 64k query tokens (under the 65,535 cap on query text,
+-- #374), all-miss, against a 1 ms timeout: hundreds of ms of real work, and the margin
+-- only widens on a slower CI runner. Pre-fix a call of this shape ran for minutes and the timeout was honored only once the loop had
 -- finished; the check now fires during tokenization, well before the probe loop.
 --
 -- If a future machine is fast enough to finish this inside 1 ms, raise the repeat count
 -- rather than lowering the timeout (1 ms is already the floor).
 SET statement_timeout = '1ms';
-SELECT repeat('alpha beta gamma delta ', 200000) @@@ repeat('zeta eta theta iota ', 200000)
+SELECT repeat('alpha beta gamma delta ', 200000) @@@ repeat('zeta eta theta iota ', 16000)
   AS never_completes;
 RESET statement_timeout;
 

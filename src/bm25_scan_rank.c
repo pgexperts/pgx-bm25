@@ -170,16 +170,23 @@ seg_posting_cb(uint32 local_docid, uint32 tf, uint32 field_id, void *state)
 /* Scan the pending list once, summing live (TID-valid) docs and their doclen, to
  * fold the unsealed corpus into the global IDF/avgdl stats (Critical Decision 2:
  * the scorer's live corpus = meta.ndocs + live pending docs, so read-your-writes
- * scoring is correct before a seal). meta.ndocs/total_len are sealed-only. */
+ * scoring is correct before a seal). meta.ndocs/total_len are sealed-only.
+ *
+ * Only a CLOSED document is counted (ADR 0132): a document whose append stopped between
+ * two records is never sealed, so counting it here would make N and avgdl move when the
+ * seal runs. bm25_pending_doc_track_next decides; every record goes to it, invalidated
+ * ones included, because an invalidated record can be what abandons an open document. */
 static void
 pending_global_stats(Relation index, BlockNumber pending_head, uint32 epoch_bound,
                      uint64 *out_ndocs, uint64 *out_total_len)
 {
     BlockNumber blk = pending_head;
     BM25PendingWalk w;
+    BM25PendingDocTrack track;
 
     *out_ndocs = 0;
     *out_total_len = 0;
+    bm25_pending_doc_track_init(&track);
     bm25_pending_walk_init(&w, index, epoch_bound);
     while (blk != InvalidBlockNumber)
     {
@@ -195,15 +202,18 @@ pending_global_stats(Relation index, BlockNumber pending_head, uint32 epoch_boun
         bm25_pending_iter_begin(&it, pg);
         while (bm25_pending_iter_next(&it))
         {
-            if (!ItemPointerIsValid(&it.cur->tid))
-                continue;       /* slot invalidated by a VACUUM sweep */
-            /* v7 (#57): a document too large for one page is several records. Count the
-             * FIRST part only -- this loop counts DOCUMENTS, and every part repeats the
-             * whole document's doclen, so counting parts would inflate both N and sumdoclen
-             * by the part count. That lands straight in idf and avgdl: the 4000-term row
-             * in sql/77 spans ~21 parts, which made N read 22 for a two-row table and the
-             * score come out 15x high until the seal collapsed it. */
-            if ((it.cur->flags & BM25_PENDING_DOC_CONT) != 0)
+            bool    abandoned;
+            bool    closes;
+
+            /* v7 (#57): a document too large for one page is several records. Count it
+             * ONCE, at the record that closes it -- this loop counts DOCUMENTS, and every
+             * part repeats the whole document's doclen, so counting parts would inflate both
+             * N and sumdoclen by the part count. That lands straight in idf and avgdl: the
+             * 4000-term row in sql/77 spans ~21 parts, which made N read 22 for a two-row
+             * table and the score come out 15x high until the seal collapsed it. A
+             * pre-marker document closes at its head, which is where this used to count. */
+            (void) bm25_pending_doc_track_next(&track, it.cur, &abandoned, &closes);
+            if (!closes)
                 continue;
             *out_ndocs += 1;
             *out_total_len += it.cur->doclen;
@@ -244,8 +254,8 @@ pending_stats_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bo
      * was then discarded (acc_active is still false when the next head arrives, so
      * nothing was emitted) -- UB and an MSan report rather than a wrong answer.
      *
-     * The `!acc_active` arm added below now continues before that read, so this
-     * initializer no longer has a reachable path to protect. Keep it: it is the reason
+     * The document tracker now classifies such a record as SKIP before that read, so
+     * this initializer no longer has a reachable path to protect. Keep it: it is the reason
      * the two are independent, so a future rearrangement of the guard cannot silently
      * reintroduce the read. Its cost is one stack memset per call. */
     uint32      len_by_field[BM25_MAX_FIELDS] = {0};   /* per-DOCUMENT scratch, spans its parts */
@@ -254,13 +264,14 @@ pending_stats_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bo
      * sum-of-tf fallback below is then skipped entirely, including on its
      * continuations. */
     bool        len_stored = false;
-    /* The tid of the document being accumulated, so a continuation that belongs to
-     * SOMEONE ELSE is dropped instead of folded into it. See the check at its use. */
-    ItemPointerData acc_tid;
+    /* Which records make up a document (ADR 0132). It replaces the tid this walk used to
+     * keep for the stranded-continuation check, and adds the one that check could not
+     * make: an OPEN document, whose append stopped between two records, is discarded
+     * instead of emitted, since the seal will not keep it. */
+    BM25PendingDocTrack track;
     uint32      f2;
 
-    ItemPointerSetInvalid(&acc_tid);
-
+    bm25_pending_doc_track_init(&track);
     bm25_pending_walk_init(&w, index, epoch_bound);
     while (blk != InvalidBlockNumber)
     {
@@ -280,9 +291,22 @@ pending_stats_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bo
             char   *p = (char *) dh + bm25_pending_doc_entries_off(dh);
             uint32  k;
             uint32  f;
+            bool    abandoned;
+            bool    closes;
+            BM25PendingDocStep step;
 
-            if (!ItemPointerIsValid(&dh->tid))
-                continue;       /* slot invalidated by a VACUUM sweep */
+            step = bm25_pending_doc_track_next(&track, dh, &abandoned, &closes);
+            if (abandoned)
+                acc_active = false;     /* never sealed, so never counted (ADR 0132) */
+            if (step == BM25_PENDING_STEP_SKIP)
+                /* An invalidated slot, a record of an abandoned document, or a
+                 * continuation with nothing to continue -- part 0 was invalidated by a
+                 * VACUUM sweep that was then cancelled, so it never opened a document here
+                 * (ADR 0069; bm25_pending_drain drops the same fragment for the same
+                 * reason). Folding a stranded continuation's entries into whatever
+                 * document preceded it inflated that document's length and so skewed
+                 * avgdl. */
+                continue;
 
             /* v7 (#57): accumulate across a document's parts and emit ONCE per document.
              * out_len[] would be right either way (each entry is counted once wherever it
@@ -290,10 +314,12 @@ pending_stats_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bo
              * per-record emit would count a spanning document once per part and inflate
              * N_field -- i.e. deflate that field's idf. tok_by_field is plain counters, so
              * carrying it across a page boundary is safe. */
-            if ((dh->flags & BM25_PENDING_DOC_CONT) == 0)
+            if (step == BM25_PENDING_STEP_HEAD)
             {
                 const uint32 *fl;
 
+                /* The previous document, if still held, closed: an open one was
+                 * abandoned by this record above. */
                 if (acc_active)
                     for (f = 0; f < field_count; f++)
                         if (len_by_field[f] > 0)
@@ -304,7 +330,6 @@ pending_stats_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bo
                 for (f = 0; f < field_count; f++)
                     len_by_field[f] = 0;
                 acc_active = true;
-                acc_tid = dh->tid;
 
                 /* v8: take the stored doclens. dh->nfieldlens is the WRITING index's
                  * field_count and this reader's field_count is the same metapage value,
@@ -319,17 +344,6 @@ pending_stats_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bo
                     for (f = 0; f < field_count; f++)
                         len_by_field[f] = fl[f];
             }
-            else if (!acc_active || !ItemPointerEquals(&acc_tid, &dh->tid))
-                /* A continuation with nothing to continue -- part 0 was invalidated by
-                 * a VACUUM sweep that was then cancelled, so it never opened a document
-                 * here (ADR 0069; bm25_pending_drain has the same arm, and drops the
-                 * fragment for the same reason). Without this check the orphan's term
-                 * entries were folded into whatever document happened to precede it,
-                 * inflating that document's length and therefore skewing avgdl. The
-                 * pre-existing zero-initialization of the scratch covers only the case
-                 * where the orphan is the FIRST record the walk sees; this covers the
-                 * rest. */
-                continue;
 
             if (!len_stored)
                 for (k = 0; k < dh->ndocterms; k++)
@@ -346,7 +360,10 @@ pending_stats_by_field(Relation index, BlockNumber pending_head, uint32 epoch_bo
         blk = next;
     }
 
-    /* Last document on the chain. */
+    /* Last document on the chain: emitted if it closed, discarded if its last record
+     * carried BM25_PENDING_DOC_MORE. */
+    if (bm25_pending_doc_track_end(&track))
+        acc_active = false;
     if (acc_active)
         for (f2 = 0; f2 < field_count; f2++)
             if (len_by_field[f2] > 0)
@@ -989,7 +1006,7 @@ bm25_scan_build_ranking_exhaustive(Relation index, BM25ScanOpaque so,
      * SAME roots the segment stored (build/insert tokenize via bm25_analyze too).
      * Tokenizing un-stemmed here would look up surface forms the index never stored
      * and silently match nothing. Reuses the qcfg resolved + gated above. */
-    nq = bm25_analyze(&qcfg, query, querylen, &qtoks);
+    nq = bm25_analyze_query(&qcfg, query, querylen, &qtoks);
 
     /* #268: the pinned idf is indexed by the capped build's token ordinal, which is
      * this build's work index only on the plain OR path (works[] maps qtoks 1:1
@@ -1165,7 +1182,8 @@ bm25_scan_build_ranking_exhaustive(Relation index, BM25ScanOpaque so,
         int         nl,
                     i,
                     total = 0,
-                    nphrase = 0;
+                    nphrase = 0,
+                    budget_tok = BM25_MAX_QUERY_TOKENS; /* shared by all leaves */
 
         nl = bm25_query_flatten(so->qtree, leaves, BM25_QUERY_MAX_LEAVES);
         for (i = 0; i < nl; i++)
@@ -1176,19 +1194,22 @@ bm25_scan_build_ranking_exhaustive(Relation index, BM25ScanOpaque so,
              * which then scores as an OR alternative under the leaf's ONE presence
              * bit -- the leaf bit sets iff ANY expansion hits (D8 OR semantics). The
              * expanded terms are the RAW stemmed dict bytes and must NOT be re-stemmed
-             * (bm25_analyze), so this path bypasses the analyzer. Field scope/boost
-             * come from the leaf, applied in the per-term loop below like any leaf. */
+             * (bm25_analyze), so this path bypasses the analyzer, and with it the token
+             * budget: the expansion cap bounds it. Field scope/boost come from the leaf,
+             * applied in the per-term loop below like any leaf. */
             /* checked: bm25_query_flatten returns leaf nodes only -- the tag below is
              * abbreviated only because this line has no room left for the full name. */
             Assert(leaves[i]->kind == BM25Q_MATCH || leaves[i]->kind == BM25Q_TERM ||
                    leaves[i]->kind == BM25Q_PHRASE ||
                    leaves[i]->kind == BM25Q_WILDCARD);   /* checked: query_flatten */
             if (leaves[i]->kind == BM25Q_WILDCARD)
-                lnt[i] = bm25_dict_expand_wildcard(index, &snap,
+                lnt[i] = bm25_dict_expand_wildcard(index, &snap, &qcfg,
                                                    leaves[i]->text, leaves[i]->textlen,
                                                    scratchctx, &ltoks[i]);
             else
-                lnt[i] = bm25_analyze(&qcfg, leaves[i]->text, leaves[i]->textlen, &ltoks[i]);
+                lnt[i] = bm25_analyze_query_budget(&qcfg, leaves[i]->text,
+                                                   leaves[i]->textlen, &budget_tok,
+                                                   &ltoks[i]);
             /* A TERM leaf means exactly one term (QRY-05).
              *
              * BM25Q_TERM and BM25Q_MATCH were behaviourally identical: both analyzed
@@ -2236,7 +2257,7 @@ bm25_scan_build_ranking_once(Relation index, BM25ScanOpaque so,
 
         /* Same analyzer as every other path: stem the query against the
          * fingerprint-gated config just resolved above. */
-        nq = bm25_analyze(&qcfg, query, querylen, &qtoks);
+        nq = bm25_analyze_query(&qcfg, query, querylen, &qtoks);
 
         bm25_wand_build_ranking(index, so, &snap, qtoks, nq, live_ndocs,
                                 avgdl_f, fld_ndocs, fcfg, so->qfield,

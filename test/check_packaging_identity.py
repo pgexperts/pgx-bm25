@@ -50,6 +50,44 @@ RELEASED_SCRIPTS = {
 }
 
 
+# REINDEX triggers each public release shipped with, read from that release's
+# own source (git show <tag>:src/...), never assumed. The release policy is
+# that a change which forces existing indexes to be rebuilt is at least a
+# MINOR version bump (ADR 0135), and these are the source constants whose
+# increase forces one:
+#
+#   analyzer_revision  BM25_ANALYZER_REVISION (src/bm25_analyzer.c), fingerprint
+#                      component 5. A bump moves every index's analyzer
+#                      fingerprint, so every index is refused until REINDEX.
+#   cjk_revision       BM25_CJK_REVISION (src/bm25_format.h), hashed into
+#                      fingerprint component 8, which only a tokenizer = 'cjk'
+#                      index has. A bump forces a REINDEX of cjk indexes.
+#                      None = the release shipped no cjk tokenizer, so nothing
+#                      a later bump could invalidate.
+#   oldest_readable    BM25_OLDEST_READABLE (src/bm25_format.h). Raising it
+#                      drops a format reader: an index stamped older is refused
+#                      with a REINDEX hint.
+#
+# Not a trigger: min_read_version floors (they block a DOWNGRADE, not an
+# upgrade). Not covered here: a fingerprint change that rides no revision bump
+# (a new unconditional component, an edited probe word list) -- by the
+# fingerprint's own contract those ride an analyzer revision bump, and
+# t/038_standard_fingerprint_pin.pl pins the literal standard fingerprints.
+#
+# Add a row at release time, beside RELEASED_SCRIPTS; never edit an old one.
+RELEASED_VERSIONS = {
+    "1.0.0": {"analyzer_revision": 6, "cjk_revision": None, "oldest_readable": 5},
+    "1.0.1": {"analyzer_revision": 6, "cjk_revision": None, "oldest_readable": 5},
+    "1.1.0": {"analyzer_revision": 7, "cjk_revision": 3, "oldest_readable": 5},
+}
+
+
+def source_constant(root, path, name):
+    """The integer a unique `#define NAME <int>` in path sets, else None."""
+    found = re.findall(rf"^#define\s+{name}\s+(\d+)u?\b", read(root, path), re.M)
+    return int(found[0]) if len(found) == 1 else None
+
+
 def check(label, got, want):
     ok = got == want
     print(f"  {'ok  ' if ok else 'FAIL'} {label}: {got!r}"
@@ -122,39 +160,49 @@ def main():
           f"default_version={default_version} pg_floor={floor_major}")
 
     # PGXN requires a three-part semver; the control file carries the
-    # extension's two-part version. The third part is the release's own: a
-    # release that ships no SQL (1.0.1, which only added PG19 support) keeps
-    # default_version '1.0', because bumping it would demand an update script
-    # with nothing in it. So META.json must be a patch release OF the control
-    # version -- its leading parts equal default_version -- which still
-    # catches a 1.0 -> 1.1 bump that forgets META.json. A three-part
-    # default_version leaves no patch slot, so it must match exactly; a
-    # one-part one pads its minor with 0, so only the patch is free.
+    # extension's SQL version, which names the catalog objects an install has
+    # and moves only when SQL ships (bumping it otherwise would demand an
+    # update script with nothing in it). The release version names the
+    # binary, so it moves without it: 1.0.1 (PG19 support) and 1.1.0 (disk
+    # formats v9/v10, the cjk tokenizer, a REINDEX) both keep default_version
+    # '1.0'. So META.json must be a release OF the SQL major -- same major as
+    # default_version -- and not older than default_version padded to three
+    # parts (ADR 0135, superseding ADR 0128's X.Y.N rule). That still catches
+    # a 1.0 -> 1.1 default_version bump that forgets META.json (1.0.x is older
+    # than 1.1.0). Which release number is RIGHT is the next section's job.
     # Parts are PGXN semver numerals: ASCII, no leading zeros (str.isdigit
     # would also admit "01" and non-ASCII digits).
-    base = default_version.split(".")
-    if len(base) == 1:
-        base.append("0")
-    patch_slots = max(0, 3 - len(base))
     numeral = re.compile(r"0|[1-9][0-9]*")
 
-    def release_of_control(v):
+    def semver(v):
+        """(major, minor, patch) for a three-part PGXN version, else None."""
         if not isinstance(v, str):
-            return False
+            return None
         parts = v.split(".")
-        return bool(len(parts) == 3
-                    and all(numeral.fullmatch(p) for p in parts)
-                    and parts[:len(base)] == base
-                    and (patch_slots or parts == base))
+        if len(parts) != 3 or not all(numeral.fullmatch(p) for p in parts):
+            return None
+        return tuple(int(p) for p in parts)
 
-    want = ".".join(base) + ".N" * patch_slots
+    base = default_version.split(".")
+    base_ok = 1 <= len(base) <= 3 and all(numeral.fullmatch(p) for p in base)
+    check("default_version is one to three semver numerals", base_ok, True)
+    sql_floor = (tuple(int(p) for p in base) + (0,) * (3 - len(base))
+                 if base_ok else None)
+
+    def release_of_control(v):
+        sv = semver(v)
+        return bool(sv and sql_floor
+                    and sv[0] == sql_floor[0] and sv >= sql_floor)
+
+    want = (f"{sql_floor[0]}.x.y at or above "
+            f"{'.'.join(map(str, sql_floor))}") if sql_floor else "(unknown)"
 
     # ---- META.json (PGXN distribution metadata) --------------------------
     print("META.json:")
     meta = json.loads(read(root, "META.json"))
     check("name", meta.get("name"), ext)
     version = meta.get("version")
-    check(f"version {version!r} is a release of {want}",
+    check(f"version {version!r} is a release {want}",
           release_of_control(version), True)
     provides = meta.get("provides", {})
     check("provides keys", sorted(provides), [ext])
@@ -183,6 +231,46 @@ def main():
     check("resources.repository.type", repo.get("type"), "git")
     check("resources.repository.url is set",
           bool(repo.get("url")) and bool(repo.get("web")), True)
+
+    # ---- a change that forces a REINDEX is at least a minor bump ---------
+    # (ADR 0135.) Compare the source's REINDEX triggers with the newest
+    # release in RELEASED_VERSIONS: if any has gone up, META.json's
+    # (major, minor) must be greater than that release's. Placed here, not at
+    # release time, because the gate runs on every CI run: the commit that
+    # bumps a revision fails until the version moves with it.
+    print("reindex triggers:")
+    sources = {
+        "analyzer_revision": ("src/bm25_analyzer.c", "BM25_ANALYZER_REVISION"),
+        "cjk_revision": ("src/bm25_format.h", "BM25_CJK_REVISION"),
+        "oldest_readable": ("src/bm25_format.h", "BM25_OLDEST_READABLE"),
+    }
+    current = {}
+    for key, (path, name) in sources.items():
+        current[key] = source_constant(root, path, name)
+        check(f"{name} is one #define in {path}", current[key] is not None, True)
+    # Malformed keys are reported, then left out, so the sort never compares
+    # None with a tuple (a traceback is not a gate verdict).
+    releases = [(semver(v), v) for v in RELEASED_VERSIONS]
+    check("RELEASED_VERSIONS keys are three-part versions",
+          all(sv is not None for sv, _ in releases), True)
+    releases = sorted(r for r in releases if r[0] is not None)
+    if not releases:
+        failures.append("RELEASED_VERSIONS has no usable row")
+        return 1
+    newest_sv, newest = releases[-1]
+    shipped = RELEASED_VERSIONS[newest]
+    sv = semver(version)
+    check(f"version {version!r} is not older than the newest release {newest}",
+          bool(sv and sv >= newest_sv), True)
+    raised = [k for k in sources
+              if current[k] is not None and shipped[k] is not None
+              and current[k] > shipped[k]]
+    for k in sources:
+        print(f"  {k}: source {current[k]!r}, {newest} shipped {shipped[k]!r}")
+    if raised:
+        check(f"{', '.join(raised)} raised since {newest}, so version "
+              f"{version!r} is a minor bump over it",
+              bool(sv and sv[:2] > newest_sv[:2]), True)
 
     # ---- .pgx-build.yml (PGX packaging) ----------------------------------
     print(".pgx-build.yml:")

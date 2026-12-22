@@ -68,7 +68,7 @@ is($baseline_standby, $baseline_primary,
 	"baseline: standby ranked result identical to primary before any format poke");
 
 # --- (2) Breaking floor propagates through WAL replay -> standby refuses cleanly.
-# min_read_version=9 is one past this build's BM25_FORMAT_VERSION(8): the
+# min_read_version=11 is one past this build's BM25_FORMAT_VERSION(10): the
 # forward check in bm25_meta_validate refuses. The poke is a WAL-logged
 # metapage write, so replaying it onto the standby raises the SAME floor there
 # -- proving the floor travels via ordinary WAL replay, with no replica-side
@@ -76,7 +76,7 @@ is($baseline_standby, $baseline_primary,
 # NOTE: these literals are "this build + 1", not fixed numbers -- bump them with
 # BM25_FORMAT_VERSION. When the build reached v7 the old literal 7 stopped being in the
 # future and this subtest began asserting a refusal that no longer happened.
-$primary->safe_psql('postgres', qq{SELECT bm25_debug_stamp_version('fc_bm25', 9, 9, 0)});
+$primary->safe_psql('postgres', qq{SELECT bm25_debug_stamp_version('fc_bm25', 11, 11, 0)});
 $primary->wait_for_catchup($standby, 'replay', $primary->lsn('insert'));
 
 # The primary's own next query against this index would ALSO refuse now (same
@@ -96,7 +96,7 @@ my ($rc, undef, $err) = $standby->psql('postgres',
 ok($rc != 0, "standby query fails against a raised floor (does not silently succeed)");
 # The version in this pattern is the FORGED floor above, i.e. "this build + 1" -- bump it
 # with BM25_FORMAT_VERSION alongside the stamp_version literals.
-like($err, qr/requires extension format >= 9/,
+like($err, qr/requires extension format >= 11/,
 	"standby refuses a raised floor cleanly with the forward-refuse message, not a crash");
 
 # --- (3) Additive read-through: restore the floor, then prove a real additive
@@ -104,7 +104,7 @@ like($err, qr/requires extension format >= 9/,
 #     is on the primary. Restoring the floor FIRST (rather than as a trailing
 #     cleanup step after subtest 2) is what keeps the destructive poke above
 #     from wedging this subtest.
-$primary->safe_psql('postgres', qq{SELECT bm25_debug_stamp_version('fc_bm25', 8, 5, 4)});
+$primary->safe_psql('postgres', qq{SELECT bm25_debug_stamp_version('fc_bm25', 10, 5, 4)});
 $primary->wait_for_catchup($standby, 'replay', $primary->lsn('insert'));
 
 # Ordering here is incidental, not load-bearing: every metapage writer RAISES
@@ -114,7 +114,7 @@ $primary->wait_for_catchup($standby, 'replay', $primary->lsn('insert'));
 # binary's writes, and it is pinned by sql/55 cases (C)/(G); this subtest's job
 # is only to prove the region REPLICATES and reads through on a standby.
 $primary->safe_psql('postgres',
-	qq{SELECT bm25_debug_stamp_version('fc_bm25', 9, 5, (1::bigint<<31))});
+	qq{SELECT bm25_debug_stamp_version('fc_bm25', 11, 5, (1::bigint<<31))});
 $primary->safe_psql('postgres', qq{SELECT bm25_debug_write_optional_region('fc_bm25')});
 $primary->wait_for_catchup($standby, 'replay', $primary->lsn('insert'));
 

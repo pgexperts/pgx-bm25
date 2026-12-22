@@ -171,3 +171,25 @@ described above.
 Nothing about the decision changes; only the stated mechanism is corrected.
 `src/bm25_format.h` and the comment at the drain's drop branch now carry the same
 wording.
+
+## Addendum (2026-12-21)
+
+ADR 0132 meets the same lesson from the other end of a document. `drain_doc_flush`'s v8
+length assertion guarded a state that is rare, not impossible: an append interrupted between
+records leaves a document missing its tail, and an assert build trapped on it in the seal.
+
+The rule here is extended rather than replaced. A document missing its tail is dropped by
+the drain and not counted by the statistics walkers, as one missing its head is; both now
+go through one classifier (`BM25PendingDocTrack`), which also treats any later record of an
+abandoned TID as stranded. The "no WARNING" reasoning above is reused unchanged: the benign
+and the corrupt state look the same at that point, so the drain logs the dropped TID at
+DEBUG1 only.
+
+Two statements in the 2026-08-24 addendum move. `pending_global_stats` no longer skips every
+continuation outright: it counts a document at the record that closes it, through the same
+classifier, which for a document written before the marker is still its head record. And
+the wildcard residue recorded there (a fragment's terms consume `wildcard_max_expansions`),
+which #197 later closed for a stranded continuation with the walker's tid guard, now carried
+by the classifier, comes back for an incomplete document only while the walk is in
+progress: its terms are provisional and are rolled back when it is found abandoned, but
+they count toward the cap until then.

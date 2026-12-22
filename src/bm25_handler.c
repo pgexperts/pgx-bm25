@@ -121,6 +121,9 @@ char *bm25_debug_cancel_at            = NULL;
  * must have reached before a debug_cancel_at point fires. 0 = the first hit. */
 int bm25_debug_cancel_after          = 0;
 
+/* bm25_native.debug_fail_append_part: 0 = off. See the registration in _PG_init. */
+int bm25_debug_fail_append_part      = 0;
+
 static const char *const bm25_debug_pause_points[] = {
     "bulkdelete_start",         /* 1: catalog snapshot taken, no segment tombstoned */
     "bulkdelete_segment",       /* 2: first segment tombstoned, second not started */
@@ -544,6 +547,22 @@ _PG_init(void)
         "Regression-test lever only. The units are bm25_debug_work_units(); 0 lets the "
         "cancel fire at the first named point reached.",
         &bm25_debug_cancel_after,
+        0, 0, INT_MAX,
+        PGC_SUSET, GUC_NOT_IN_SAMPLE,
+        NULL, NULL, NULL);
+
+    /* bm25_native.debug_fail_append_part -- an ERROR inside a pending append, between two
+     * records of one document (ADR 0132). The real triggers (relation extension failing for
+     * want of space, an I/O error, out of memory in GenericXLogStart) cannot be produced on
+     * demand, and a crash needs TAP; the fragment they leave is what sql/160 tests. A count
+     * of records rather than a debug_pause point because the failure has to happen in the
+     * setting backend itself, with no second session. PGC_SUSET with the other levers: it
+     * makes inserts fail and leaves pages on the shared pending chain. */
+    DefineCustomIntVariable("bm25_native.debug_fail_append_part",
+        "Makes a pending append fail before writing a document's record N + 1.",
+        "Regression-test lever only. With N > 0, an INSERT whose document needs more than "
+        "N pending records raises an ERROR after writing N of them; 0 disables.",
+        &bm25_debug_fail_append_part,
         0, 0, INT_MAX,
         PGC_SUSET, GUC_NOT_IN_SAMPLE,
         NULL, NULL, NULL);
@@ -1259,7 +1278,12 @@ bm25_costestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     *corr = 0.0;
     *pages = 1.0;
 }
-/* Reject any tokenizer but "standard" -- the only M3 tokenizer (BM25_TOKENIZER_*).
+/* Accept "standard" and "cjk" (BM25_TOKENIZER_*); "cjk" only in a UTF8 database.
+ *
+ * The encoding half lives here, at DDL time, so a refused CREATE INDEX or ALTER INDEX
+ * creates or stores nothing: core runs this callback while parsing the reloptions,
+ * before the catalog is touched. bm25_analyze repeats the check (bm25_cjk_require_utf8)
+ * for any config that reaches it another way.
  *
  * NOT static, and that is the point (#148 HDL-07). Two surfaces take a tokenizer
  * name from the user -- this reloption, and the explicit-config debug overloads
@@ -1271,11 +1295,17 @@ bm25_costestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 void
 bm25_validate_tokenizer(const char *value)
 {
-    if (value != NULL && strcmp(value, "standard") != 0)
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("bm25: invalid tokenizer \"%s\"; only \"standard\" is supported",
-                        value)));
+    if (value == NULL || strcmp(value, "standard") == 0)
+        return;
+    if (strcmp(value, "cjk") == 0)
+    {
+        bm25_cjk_require_utf8();
+        return;
+    }
+    ereport(ERROR,
+            (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+             errmsg("bm25: invalid tokenizer \"%s\"; expected \"standard\" or \"cjk\"",
+                    value)));
 }
 
 /* Reject any analyzer but "english" (#148 HDL-07).
@@ -1727,11 +1757,12 @@ bm25_match(PG_FUNCTION_ARGS)
                          "filter path for roles it applies to.")));
 
     nd = bm25_analyze(&cfg, VARDATA_ANY(doc), VARSIZE_ANY_EXHDR(doc), &dt);
-    nq = bm25_analyze(&cfg, VARDATA_ANY(qry), VARSIZE_ANY_EXHDR(qry), &qt);
+    nq = bm25_analyze_query(&cfg, VARDATA_ANY(qry), VARSIZE_ANY_EXHDR(qry), &qt);
 
     /* OR: true if the two token sets intersect. Both operands come straight from SQL
-     * with no length cap beyond text's own and the tokenizer's per-document token
-     * ceiling (bm25_tokenize.c's BM25_MAX_DOC_TOKENS, tens of millions per side), and the
+     * with no length cap beyond text's own; the document side is bounded only by the
+     * tokenizer's array ceiling (bm25_tokenize.c's BM25_MAX_DOC_TOKENS, tens of
+     * millions) and the query side, since #374, by BM25_MAX_QUERY_TOKENS, and the
      * all-miss case is both the worst case and the common one for a nonsense query. The
      * obvious doubly-nested scan was therefore O(nd x nq) -- days of CPU at that
      * ceiling -- with no interrupt point anywhere in
@@ -1750,9 +1781,9 @@ bm25_match(PG_FUNCTION_ARGS)
      * over the full term with no fallback, so a hash here would be safe too -- the
      * choice stands on cost, not on that caveat.
      *
-     * The residual uninterruptible stretch is the qsort itself, which at the tokenizer's
-     * ceiling is ~3e8 comparisons (seconds), not days. The two bm25_analyze calls above
-     * are interruptible per word run. */
+     * The residual uninterruptible stretch is the qsort itself. The side it sorts is the
+     * smaller one, so at most BM25_MAX_QUERY_TOKENS tokens: about 1e6 comparisons. The two
+     * analyses above are interruptible per word run. */
     if (nd == 0 || nq == 0)
         PG_RETURN_BOOL(false);      /* empty query (or empty doc) matches nothing */
 

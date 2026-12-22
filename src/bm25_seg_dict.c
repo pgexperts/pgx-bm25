@@ -756,6 +756,27 @@ bm25_wild_add(BM25WildAccum *a, const char *term, int termlen)
     a->n++;
 }
 
+/* Take back the terms added since acc.out[mark]: the pending document that added them was
+ * abandoned (ADR 0132). Each is removed from the dedup table too, so a later document that
+ * has the same term adds it again. The removal must precede the pfree, because the table's
+ * key points at the copy. */
+static void
+bm25_wild_rollback(BM25WildAccum *a, int mark)
+{
+    while (a->n > mark)
+    {
+        BM25WildKey probe;
+        char       *copy;
+
+        a->n--;
+        copy = unconstify(char *, a->out[a->n].ptr);   /* bm25_wild_add's own allocation */
+        probe.ptr = copy;
+        probe.len = a->out[a->n].len;
+        (void) hash_search(a->seen, &probe, HASH_REMOVE, NULL);
+        pfree(copy);
+    }
+}
+
 /*
  * bm25_dict_expand_wildcard -- expand a WILDCARD leaf's glob PATTERN into the
  * distinct set of dictionary terms it matches, across every live segment plus
@@ -806,23 +827,27 @@ bm25_wild_add(BM25WildAccum *a, const char *term, int termlen)
  */
 int
 bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
+                          const BM25AnalyzerConfig *cfg,
                           const char *pattern, int patlen,
                           MemoryContext cxt, BM25Token **out_terms)
 {
     char           *pat;
     int             patfoldlen;
     const char     *star;
+    const char     *p;
+    int             nstars;
     int             prefixlen;
     bool            pure_prefix;
     HASHCTL         ctl;
     BM25WildAccum   acc;
     uint32          si;
     BlockNumber     blk;
-    /* Per-document state for the PENDING pass; see its header below. `acc_tid` is
-     * the tid of the document currently open, so a continuation belonging to SOMEONE
-     * ELSE (or to nobody) is dropped rather than expanded. */
-    ItemPointerData acc_tid;
-    bool            acc_active = false;
+    /* Per-document state for the PENDING pass; see its header below. The tracker drops
+     * a continuation belonging to SOMEONE ELSE (or to nobody) rather than expanding it,
+     * and finds a document abandoned mid-append; doc_mark is acc.n when the current
+     * document's head was read, so the terms it first added can be taken back out. */
+    BM25PendingDocTrack track;
+    int             doc_mark = 0;
     /* XCUT-03: destination of BOTH passes' copy-then-unlock. One buffer is enough
      * because the passes are strictly sequential -- the segment walk is finished
      * before the pending walk starts -- and each page is fully consumed before the
@@ -861,8 +886,15 @@ bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
      *
      * The fold is not byte-length preserving, so every length below must be derived
      * from the FOLDED pattern; patlen describes the caller's bytes and is used only to
-     * echo the pattern back in errors. */
-    pat = bm25_fold_term(pattern, patlen, &patfoldlen);
+     * echo the pattern back in errors.
+     *
+     * Under tokenizer = 'cjk' the pattern is width-folded before the case fold, as the
+     * analyzer folded the text, and a pattern no 'cjk' term can match is an ERROR here
+     * rather than an empty expansion (R28 / D11 of the CJK design;
+     * bm25_wildcard_fold_pattern says why). This is the one place that check runs: parse
+     * takes the same fold under 'cjk' (#377) but judges only the pattern's shape -- its
+     * star, prefix and star count -- and leaves the verdict on its content here. */
+    pat = bm25_wildcard_fold_pattern(cfg, pattern, patlen, true, &patfoldlen);
 
     /* Re-validate the LENGTH cap against the folded pattern (QRY-06).
      *
@@ -897,6 +929,26 @@ bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
                  errdetail("Case folding is not length-preserving; the matcher runs on "
                            "the folded pattern.")));
 
+    /* Re-count stars on the folded pattern. Under 'cjk' a fullwidth asterisk folds to
+     * '*' and becomes a wildcard; the index paths' parse already counted it, on this same
+     * fold (#377). Under 'standard' parse counted the raw bytes, but only the case fold
+     * runs and no character's lowercase form is '*'. So this repeats the parse-time
+     * verdict under either, and is kept because the cap must hold on the bytes the matcher
+     * consumes whatever a caller checked. The loop is bounded by the length cap just
+     * enforced. */
+    nstars = 0;
+    for (p = pat; p < pat + patfoldlen; p++)
+        if (*p == '*')
+            nstars++;
+    if (nstars > bm25_wildcard_max_stars)
+        ereport(ERROR,
+                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                 errmsg("bm25: wildcard pattern has %d '*' wildcards, maximum is %d (bm25_native.wildcard_max_stars)",
+                        nstars, bm25_wildcard_max_stars),
+                 cfg->tokenizer_type == BM25_TOKENIZER_CJK
+                 ? errdetail("Width folding turns a fullwidth asterisk into a wildcard.")
+                 : 0));
+
     star = memchr(pat, '*', (size_t) patfoldlen);
     if (star == NULL)
         ereport(ERROR,
@@ -907,12 +959,13 @@ bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
     /* Belt-and-suspenders: parse-time validate_wildcard_pattern already enforced
      * both of these, so a wildcard reaching the expander has a valid prefix.
      *
-     * Measured against the FOLDED prefix, which is deliberately not the same quantity
-     * parse time measured: min_prefix exists to bound the dictionary scan, and dict
-     * bytes are folded, so the folded length is the one that matters. A fold that
-     * SHORTENS its input (Kelvin sign to 'k' under ICU) can therefore make a
-     * parse-accepted pattern error here instead. That is a loud, clean rejection of an
-     * exotic pattern, never a silent wrong answer, so it is left as is. */
+     * Measured against the FOLDED prefix, which under 'standard' is deliberately not the
+     * same quantity parse time measured (under 'cjk' parse folds too): min_prefix exists
+     * to bound the dictionary scan, and dict bytes are folded, so the folded length is the
+     * one that matters. A fold that SHORTENS its input (Kelvin sign to 'k' under ICU) can
+     * therefore, under 'standard', make a parse-accepted pattern error here instead.
+     * That is a loud, clean rejection of an exotic pattern, never a silent wrong answer,
+     * so it is left as is. */
     if (prefixlen < bm25_wildcard_min_prefix)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1138,10 +1191,10 @@ bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
      * one whose output is neither a TID nor filtered downstream. The TID-emitting
      * walkers (the @@@ collector, the AND mask, the phrase stash, bm25_load_if_needed)
      * are corrected for free -- a fragment's TID belongs to a heap tuple VACUUM was
-     * removing, so the heap recheck drops it. pending_global_stats skips CONT records
-     * outright. This one emits a term SET; nothing downstream can filter it, so the
-     * fragment's terms enter the expansion. Post-#196 they carry df 0 and are dropped
-     * from scoring, which leaves exactly one observable: they consume
+     * removing, so the heap recheck drops it. pending_global_stats counts a document
+     * only at the record that closes it. This one emits a term SET; nothing downstream
+     * can filter it, so the fragment's terms enter the expansion. Post-#196 they carry
+     * df 0 and are dropped from scoring, which leaves exactly one observable: they consume
      * bm25_native.wildcard_max_expansions, so a wildcard can hit the cap and ERROR
      * where it otherwise would not, until the next seal drops the fragment.
      *
@@ -1158,9 +1211,18 @@ bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
      * against a full page, so every part of a MULTI-PART document starts on a fresh
      * one and a document's head and its continuations are never on the same page.
      * (A small single-part record does share a page with its neighbours -- it just
-     * has no continuation to be separated from.) */
+     * has no continuation to be separated from.)
+     *
+     * ABANDONED DOCUMENTS (ADR 0132). A document whose append stopped between two records
+     * is never sealed, so its terms must not stay in the expansion either. The terms a
+     * document adds are provisional until it closes: the set is append-only and the
+     * document's records are consecutive, so taking them back is a rollback of acc.out to
+     * the mark taken at its head (bm25_wild_rollback). A term the set already held before
+     * the head is not re-added, so it is untouched by the rollback. They still count
+     * toward wildcard_max_expansions while provisional, so the cap can be reached before
+     * the document is found to be abandoned -- ADR 0069's residue, narrowed to this walk. */
     blk = snap->pending_head;
-    ItemPointerSetInvalid(&acc_tid);
+    bm25_pending_doc_track_init(&track);
     bm25_pending_walk_init(&pwalk, index, snap->next_gen);
     while (blk != InvalidBlockNumber)
     {
@@ -1207,17 +1269,17 @@ bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
             BM25PendingDocHeader *dh = pit.cur;
             char   *p = (char *) dh + bm25_pending_doc_entries_off(dh);
             uint32  k;
+            bool    abandoned;
+            bool    closes;
+            BM25PendingDocStep step;
 
-            if (!ItemPointerIsValid(&dh->tid))
-                continue;       /* tombstoned pending doc */
-
-            if ((dh->flags & BM25_PENDING_DOC_CONT) == 0)
-            {
-                acc_active = true;
-                acc_tid = dh->tid;
-            }
-            else if (!acc_active || !ItemPointerEquals(&acc_tid, &dh->tid))
-                continue;       /* stranded continuation (ADR 0069) -- see the header */
+            step = bm25_pending_doc_track_next(&track, dh, &abandoned, &closes);
+            if (abandoned)
+                bm25_wild_rollback(&acc, doc_mark);
+            if (step == BM25_PENDING_STEP_SKIP)
+                continue;       /* tombstoned, abandoned, or stranded (ADR 0069) */
+            if (step == BM25_PENDING_STEP_HEAD)
+                doc_mark = acc.n;
 
             for (k = 0; k < dh->ndocterms; k++)
             {
@@ -1241,6 +1303,8 @@ bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
         next = BM25PageGetOpaque(pg)->nextblk;    /* off the copy: buf is long gone */
         blk = next;
     }
+    if (bm25_pending_doc_track_end(&track))
+        bm25_wild_rollback(&acc, doc_mark);       /* the chain ended mid-document */
 
     hash_destroy(acc.seen);     /* the term copies it referenced live on in cxt */
     pfree(pat);

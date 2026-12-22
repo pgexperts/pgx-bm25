@@ -5,6 +5,7 @@
  * whole character (issue #295). One bit per byte: set = the character is a letter or
  * digit (a word byte), clear = a separator, including every byte the encoding leaves
  * unmapped. ASCII (0x00-0x7F) is not covered here; the analyzer classifies it itself.
+ * bm25_cjk.c restates the LATIN1 table for U+0080-U+00FF in a UTF-8 database (ADR 0130).
  *
  * PINNED, deliberately: generated from PostgreSQL 18.6's conversion maps
  * (src/backend/utils/mb/Unicode/<enc>_to_utf8.map; LATIN1 is the identity) and its

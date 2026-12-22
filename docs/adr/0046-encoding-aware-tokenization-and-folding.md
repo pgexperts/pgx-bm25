@@ -219,3 +219,19 @@ analyzer revision 6). A high byte is a word byte when a generated, per-encoding 
 encoding maps it to a letter or digit; unmapped bytes are separators, and SQL_ASCII high bytes
 are word bytes. Run splitting stays a pure function of the database encoding. Case folding is
 unchanged, at core parity.
+
+## Addendum (2026-12-17)
+
+The statement that the three helpers (`bm25_is_word_byte`, `bm25_next_char`, `bm25_fold_term`) are the only place word-ness is decided now has a scoped exception. Under `tokenizer = 'cjk'` (ADR 0129) classification is by code point in `src/bm25_cjk.c`, on a hand-written table that no locale or ICU data feeds, and WORD runs inside it still go through the unchanged helpers. The snippet edge test is likewise no longer the byte predicate alone: under `cjk` an excerpt edge may land on any analyzer unit boundary that is not strictly inside a WORD run. The `standard` tokenizer is unchanged in both respects.
+
+## Addendum (2026-12-17, #375)
+
+The consequence "Non-ASCII punctuation now joins adjacent words" no longer holds in a UTF-8
+database, and the rule did not change where this record predicted. Under `standard`,
+`bm25_next_char` now separates at a non-ASCII character that the `cjk` classifier's table
+calls a separator, and in U+0080-U+00FF at any character the LATIN1 word table does not call a
+letter (ADR 0130, analyzer revision 7). The change is in `bm25_next_char`, which has the whole
+character, not in `bm25_is_word_byte` alone: that byte test still calls every non-ASCII byte
+in a multibyte encoding a word byte. "A multibyte character is a word character" still
+describes `EUC_*`, `MULE_INTERNAL` and any UTF-8 character neither table names. Splitting still
+reads no `LC_CTYPE`; both tables are fixed in the extension.

@@ -192,7 +192,12 @@ typedef struct BM25Token
      * src_off/src_len across all its lexemes. Inert for every other caller
      * (build/insert/scan read only ptr/len/pos); bm25_tokenize sets them to the
      * no-source-run sentinel (-1, 0) rather than a real span, because it feeds no
-     * snippet path. */
+     * snippet path.
+     * Under tokenizer = 'cjk' (analyze_cjk) a span is still ORIGINAL bytes, but a WORD
+     * run's src_len is its source length while the dictionary saw its width-folded
+     * bytes, and a CJK token's span covers the one or two characters it was made from
+     * (with a composed halfwidth letter's mark, and the variation selectors after either
+     * character), so adjacent bigrams' spans overlap by one character. */
     int         src_off;
     int         src_len;
 } BM25Token;
@@ -295,14 +300,24 @@ extern void   bm25_analyzer_default_config(BM25AnalyzerConfig *out);
 extern void   bm25_validate_language(const char *value);
 /* validate_string callback for the `tokenizer` reloption (bm25_handler.c), exported
  * so the explicit-config debug tokenizer overloads in bm25_tokenize.c enforce the
- * SAME set rather than a second copy of it. Accepts only "standard". */
+ * SAME set rather than a second copy of it. Accepts "standard" and, in a UTF8
+ * database only, "cjk". */
 extern void   bm25_validate_tokenizer(const char *value);
+/* Raise 0A000 unless the database encoding is UTF8: the 'cjk' tokenizer decodes code
+ * points and has no other decoder (bm25_tokenize.c). Called by the validator above at
+ * DDL time and again by bm25_analyze, so a 'cjk' config cannot reach the decoder in
+ * another encoding by any route. */
+extern void   bm25_cjk_require_utf8(void);
 
 /* FNV-1a over (stemmer_id || language || stopword_set_hash || tokenizer_type ||
- * analyzer_revision || database_encoding || probe_hash), little-endian for the six
- * uint32 operands; language is the lowercased cfg->language up to AND INCLUDING its
- * NUL. probe_hash (#296) hashes the resolved dictionary's fold and lexize output over a
- * fixed word list, cached per backend by dictionary OID.
+ * analyzer_revision || database_encoding || probe_hash [|| cjk_probe]), little-endian
+ * for the uint32 operands; language is the lowercased cfg->language up to AND
+ * INCLUDING its NUL. probe_hash (#296) hashes the resolved dictionary's fold and lexize
+ * output over a fixed word list, cached per backend by dictionary OID. cjk_probe, the
+ * eighth component, is present ONLY when tokenizer_type is not
+ * BM25_TOKENIZER_STANDARD: it is bm25_cjk_probe(BM25_CJK_REVISION), so a 'standard'
+ * fingerprint is computed by exactly the seven steps it always was and no existing
+ * index moves, while a later 'cjk' change moves only 'cjk' fingerprints.
  * Concatenation order is fixed and part of the on-disk contract -- a new component is
  * APPENDED, never inserted; bm25_analyzer_fingerprint's body is authoritative if this
  * list ever drifts from it again. The revision covers what the other components
@@ -353,9 +368,49 @@ extern bool   bm25_phrase_fallback_is_and(Relation index);
  * is kept as its lowercased surface form. Deterministic for a given database: a
  * pure function of (cfg->stem_dict_oid, database default collation, token). The
  * collation operand is not new -- ts_lexize has always folded through it -- but it is
- * why a collation-provider upgrade is a REINDEX event here (ADR 0046). */
+ * why a collation-provider upgrade is a REINDEX event here (ADR 0046).
+ * Under cfg->tokenizer_type == BM25_TOKENIZER_CJK (UTF8 databases only; it ERRORs
+ * otherwise) the text is width-folded and classified first: WORD runs take the
+ * pipeline above, CJK runs become overlapping bigrams that bypass the dictionary,
+ * stoplist and fold, each at its own position (bm25_tokenize.c, bm25_cjk.c). */
 extern int    bm25_analyze(const BM25AnalyzerConfig *cfg, const char *text,
                            int textlen, BM25Token **out);
+/* As bm25_analyze, but stops at the first token past `limit` and returns -1; *out then
+ * holds exactly `limit` valid tokens, the text's first. Ingest passes what remains of the
+ * BM25_DOC_TOKEN_LIMIT document ceiling and raises its own error (#374); bm25_snippet uses
+ * the tokens it got (#382). */
+extern int    bm25_analyze_limited(const BM25AnalyzerConfig *cfg, const char *text,
+                                   int textlen, int limit, BM25Token **out);
+/* The per-document token ceiling, summed across a document's fields, that BOTH ingest
+ * paths enforce during analysis (ADR 0079's rule; its number is ADR 0133's). It is a bound
+ * on the inserting backend's memory and on how long the pending append holds the metapage
+ * exclusively, not the width of any disk field: a pending term entry larger than a page is
+ * written as pieces (format v9), and segments store tf and positions as uint32. 2^20 - 1
+ * admits every 2,000,000-character document under a one-lexeme-per-run analyzer, since
+ * such a document has at most 1,000,000 runs. (BM25_MAX_DOC_TOKENS, in bm25_tokenize.c,
+ * is a different thing: the token array's allocator ceiling.) bm25_snippet's field cap
+ * does NOT follow it; see BM25_SNIPPET_FIELD_TOKEN_LIMIT. */
+#define BM25_DOC_TOKEN_LIMIT  1048575
+/* Token cap on query text and analyzer-probe input, no GUC (#374, #382). It was the
+ * document ceiling until that rose (ADR 0133) and was kept: a query of 65,535 tokens is
+ * already far past any search, and the cap is what bounds a statement's analysis memory. */
+#define BM25_MAX_QUERY_TOKENS 65535
+/* How many of a field's tokens bm25_snippet analyzes per call (#399). It runs once per
+ * RETURNED ROW, so its cost is per row, and it followed the document ceiling until that
+ * rose sixteenfold (ADR 0133); this keeps the per-row work at what it was before. A field
+ * longer than this is highlighted from its first BM25_SNIPPET_FIELD_TOKEN_LIMIT tokens: a
+ * hit past them is not a hit, so a row whose only hits lie there gets NULL. Not a GUC: the
+ * cap is about cost, and the value already bounded every indexed field until format v10. */
+#define BM25_SNIPPET_FIELD_TOKEN_LIMIT 65535
+/* bm25_analyze capped at BM25_MAX_QUERY_TOKENS, ERRORing (54000) past it: for the
+ * @@@ / &@@ right-hand side and the debug functions that run the analyzer. */
+extern int    bm25_analyze_query(const BM25AnalyzerConfig *cfg, const char *text,
+                                 int textlen, BM25Token **out);
+/* The same for one leaf of a query tree: the cap is *budget, which starts at
+ * BM25_MAX_QUERY_TOKENS and is reduced by what each leaf emits, so the leaves share one
+ * cap (#382). */
+extern int    bm25_analyze_query_budget(const BM25AnalyzerConfig *cfg, const char *text,
+                                        int textlen, int *budget, BM25Token **out);
 /* qsort/bsearch comparator over BM25Token: length first, then bytes, so equality is
  * exactly (len, bytes) equality. Defined in bm25_handler.c (bm25_match); shared with
  * bm25_snippet's hit set (#305 XCUT-06), the same sort + bsearch shape. */
@@ -371,7 +426,10 @@ extern int    bm25_token_cmp(const void *a, const void *b);
  * ("invalid byte sequence") if it would extend past `remaining` (> 0) bytes; it is
  * the only character-length primitive, in place of the deprecated pg_mblen (TEXT-08).
  * bm25_next_char returns the same length (so a caller always advances and never
- * overreads) and sets *is_word.
+ * overreads) and sets *is_word, the 'standard' tokenizer's answer for a whole character.
+ * bm25_is_word_byte is the byte-level test behind it; in a UTF-8 database it is coarser,
+ * calling every non-ASCII byte a word byte where bm25_next_char separates at non-ASCII
+ * punctuation (#375).
  * bm25_fold_term returns a NUL-terminated palloc'd fold with its length in
  * *foldedlen; it is NOT byte-length preserving, so callers must use *foldedlen and
  * must not carry offsets across the fold. */
@@ -379,10 +437,19 @@ extern bool   bm25_is_word_byte(unsigned char c);
 extern int    bm25_mblen_bounded(const char *p, int remaining);
 extern int    bm25_next_char(const char *p, int remaining, bool *is_word);
 extern char  *bm25_fold_term(const char *s, int len, int *foldedlen);
+/* The fold a wildcard pattern takes before it is globbed against dictionary terms:
+ * bm25_fold_term under 'standard'; under 'cjk' the width fold first, and, when
+ * reject_impossible, the ERROR for a pattern no 'cjk' term can match (R28 of the CJK
+ * design). Shared by the parser's wildcard checks, the expander and the snippet glob so
+ * they cannot drift apart.
+ * Defined in bm25_tokenize.c. */
+extern char  *bm25_wildcard_fold_pattern(const BM25AnalyzerConfig *cfg, const char *pattern,
+                                         int patlen, bool reject_impossible, int *foldedlen);
 /* The generated high-half (0x80-0xFF) word-class bitmap of a single-byte server
  * encoding -- 16 bytes, one bit per byte -- or NULL when the encoding has none
- * (bm25_sb_wordclass.c, written by ci/gen_sb_wordclass.py; issue #295). Only
- * bm25_is_word_byte consults it. */
+ * (bm25_sb_wordclass.c, written by ci/gen_sb_wordclass.py; issue #295). Consulted by
+ * bm25_is_word_byte. In a UTF-8 database U+0080-U+00FF is classed by bm25_cjk.c's ranges,
+ * which restate the LATIN1 table (t/026 compares them). */
 extern const uint8 *bm25_sb_wordclass(int encoding);
 
 /* Field-config page helpers (BM25_PAGE_FIELDCFG; defined in bm25_analyzer.c).
@@ -798,6 +865,8 @@ extern void  bm25_pending_append_multi(Relation index, Relation heaprel,
                                        uint32 field_count,
                                        uint8 key_type, uint16 key_size,
                                        const unsigned char *key);
+/* The append's document-token-ceiling ERROR, shared with bm25_insert's early stop. */
+extern void  bm25_pending_doc_tokens_error(int ntok, bool at_least);
 /* Key config off the PENDING list, for a keyed index with no sealed keyed segment
  * yet (CREATE INDEX on an empty table, then INSERT). Returns false if the pending
  * list is empty or keyless. See bm25_ranked_keys_fill_from_pending. */
@@ -930,6 +999,13 @@ extern void  bm25_debug_pause_point(const char *point);
 extern char *bm25_debug_cancel_at;
 extern int   bm25_debug_cancel_after;
 
+/* bm25_native.debug_fail_append_part (PGC_SUSET, 0 = off): with N > 0 the pending append
+ * raises an ERROR when it is about to start a document's record N + 1, so N records of
+ * that document stay on the chain -- the fragment an ordinary ERROR between two records
+ * leaves (a failed page allocation, an out-of-memory GenericXLogStart), reachable from a
+ * regression suite without a crash (sql/160, ADR 0132). TEST LEVER: inert unless set. */
+extern int   bm25_debug_fail_append_part;
+
 /* The decode boundary for one BM25PendingTermEntry, and THE definition of that
  * record's on-page stride: bounds the fixed header and then the MAXALIGN'd
  * (header + termlen + pos_bytes) span to [cur, end), and returns that span so the
@@ -967,6 +1043,56 @@ extern Buffer bm25_pending_walk_read(BM25PendingWalk *w, BlockNumber blk);
 extern void  bm25_pending_iter_begin(BM25PendingIter *it, Page page);
 extern bool  bm25_pending_iter_next(BM25PendingIter *it);
 extern void  bm25_pending_iter_end(BM25PendingIter *it);
+
+/* Which records of a pending chain make up a document a walker may count (ADR 0132). A
+ * document is OPEN while its latest record carries BM25_PENDING_DOC_MORE, CLOSED once a
+ * record of it without the bit has been read, and ABANDONED when it is open and the next
+ * record is not its next part -- another tid, not a continuation, an invalidated tid, or
+ * the end of the walk. Abandoned is final. A record whose document is abandoned, a
+ * stranded continuation (ADR 0069) and an invalidated record all classify as SKIP. A
+ * continuation of a document already closed (written before the marker existed) is a
+ * PART of it and leaves it closed, so pre-marker documents read as they always have.
+ *
+ * Every walker that seals or counts per document -- the drain, pending_global_stats,
+ * pending_stats_by_field, pending_df, pending_df_by_field and the wildcard expander --
+ * feeds EVERY record in chain order, invalidated ones included, to
+ * bm25_pending_doc_track_next and calls bm25_pending_doc_track_end when the walk ends, so
+ * none of them re-derives the rule. Walkers whose output is a TID need none of this: the
+ * heap recheck removes a fragment's TID, which belongs to an aborted insert. */
+typedef enum BM25PendingDocStep
+{
+    BM25_PENDING_STEP_SKIP,     /* the record belongs to no document a walker counts */
+    BM25_PENDING_STEP_HEAD,     /* the record opens a document */
+    BM25_PENDING_STEP_PART      /* the record is a later part of the current document */
+} BM25PendingDocStep;
+
+typedef struct BM25PendingDocTrack
+{
+    bool            current;    /* a document is current, and tid names it */
+    bool            open;       /* the current document's latest record carried MORE */
+    bool            have_dropped;
+    ItemPointerData tid;
+    ItemPointerData dropped;    /* the tid of the last document abandoned on this walk */
+} BM25PendingDocTrack;
+
+extern void  bm25_pending_doc_track_init(BM25PendingDocTrack *t);
+/* Classifies one record. *abandoned is set when the document current before this record
+ * is abandoned by it; *closes when this record is the one that closes the current
+ * document. Both are about documents, not records: on a SKIP record *abandoned may still
+ * be set (an invalidated or foreign record cutting an open document short). */
+extern BM25PendingDocStep bm25_pending_doc_track_next(BM25PendingDocTrack *t,
+                                                      const BM25PendingDocHeader *dh,
+                                                      bool *abandoned, bool *closes);
+/* The walk has ended. Returns true when the current document is open, i.e. abandoned by
+ * the end of the chain. */
+extern bool  bm25_pending_doc_track_end(BM25PendingDocTrack *t);
+/* Whether the current document is still open after the record just classified, so a
+ * credit earned on it has to be held until it closes. */
+static inline bool
+bm25_pending_doc_track_is_open(const BM25PendingDocTrack *t)
+{
+    return t->current && t->open;
+}
 extern bool  bm25_pending_page_has_dead(Page page, IndexBulkDeleteCallback cb,
                                         void *cb_state);
 /* VACUUM sweep (Task 17): invalidate pending entries whose TID is dead per cb and
@@ -1052,8 +1178,11 @@ extern bool  bm25_segcat_first_entry(Relation index, BM25SegCatEntry *out);
  * term in N sources scores once under the leaf bit). Returns the count; *out_terms
  * is a cxt-palloc'd BM25Token array (ptr/len valid, rest inert). Matches the RAW
  * lowercased pattern against the STEMMED dict bytes (D8: no re-stem). Field scope
- * is applied by the caller at scoring time. ERRORs on the max_expansions cap. */
+ * is applied by the caller at scoring time. ERRORs on the max_expansions cap. cfg is
+ * the index's analyzer config: under tokenizer = 'cjk' the pattern is width-folded
+ * first, and a pattern no CJK term can match ERRORs (bm25_wildcard_fold_pattern). */
 extern int   bm25_dict_expand_wildcard(Relation index, const BM25ScanSnapshot *snap,
+                                       const BM25AnalyzerConfig *cfg,
                                        const char *pattern, int patlen,
                                        MemoryContext cxt, BM25Token **out_terms);
 /* Segment-page decode boundary: seg_gen (option (d)) THEN page kind (H6), in
@@ -2189,7 +2318,7 @@ typedef struct BM25Options
                                      * analyzer (bm25_analyzer_config_from_opts). */
     int     language_offset;        /* text reloption: Snowball language, default "english" */
     int     stopwords_offset;       /* text reloption: "default" | "none", default "default" */
-    int     tokenizer_offset;       /* text reloption: "standard", default "standard" */
+    int     tokenizer_offset;       /* text reloption: "standard" | "cjk", default "standard" */
     bool    require_analyzer_match; /* bool reloption, default true */
     /* ---- M5 additions ---- */
     int     key_field_offset;       /* text: INDEX column (key or INCLUDE'd) naming the

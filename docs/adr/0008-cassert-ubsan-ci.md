@@ -124,3 +124,10 @@ bumped when a minor ships, and the cache key carries it. The hardening job also 
 
 Residual (D28): no PG19-beta cassert leg. A beta can assert on its own bugs, and
 build-and-test already carries PG19 as a non-gating leg.
+
+## Addendum (2026-11-17)
+
+Residual D28 is retired (ADR 0128, PR #360). PostgreSQL 19 became a supported major ahead of
+GA, and the hardening matrix gained a gating source-built `19rc2` leg beside 17.11 and 18.6,
+bumped to `19.0` at GA. A pre-release that asserts on its own bug is reported upstream, not
+worked around or demoted to non-gating.

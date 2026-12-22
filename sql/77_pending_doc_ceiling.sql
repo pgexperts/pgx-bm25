@@ -7,8 +7,8 @@
 -- consecutive records that all carry the same TID, the later ones flagged
 -- BM25_PENDING_DOC_CONT, and the drain accumulates them into one accumulator doc. This
 -- suite was originally written to PIN the ceiling; it now pins its removal, the two
--- narrower limits that replace it, and the properties the multi-part path could plausibly
--- get wrong.
+-- narrower limits that replaced it (one of which, the per-entry limit, v9 removed in turn),
+-- and the properties the multi-part path could plausibly get wrong.
 --
 -- The exact numbers here are BLCKSZ-dependent (capacity is 8144 at the default 8 KB) and
 -- would need re-blessing on a non-default-BLCKSZ build, as would much of the tree.
@@ -122,33 +122,39 @@ SELECT array_agg(id ORDER BY id) AS field_b_sealed FROM pdcf WHERE a @@@ 'b:fb00
 SELECT count(*) AS no_cross_attribution_sealed FROM pdcf WHERE a @@@ 'a:fb00400';
 
 -- ---------------------------------------------------------------- residual limits
--- Two narrower limits replace the page ceiling, and both must still fail LOUDLY.
+-- Two narrower limits replaced the page ceiling. The token ceiling (1) must still fail
+-- LOUDLY; the per-entry limit (2) is gone since v9, and its case now pins the removal.
 --
--- (1) Total tokens must fit uint16, because BM25PendingTermEntry.tf is 16 bits on disk.
--- This is also what keeps H7/#47's tf-wrap unreachable now that the page bound is gone:
--- a term occurring 65536 times would wrap tf to 0, yielding an empty position blob and an
--- ACCEPTED document carrying tf = 0 -- present in the table, unfindable through the index.
-INSERT INTO pdc SELECT 99, trim(repeat('alpha ', 65536));
-SELECT count(*) AS wrap_doc_absent FROM pdc WHERE id = 99;
+-- (1) The per-document token ceiling. It was 65,535, the width of the entry's on-disk tf,
+-- until v9 let an entry be written as pieces; since v10 it is 1,048,575, a bound on memory
+-- and on the append's lock hold (ADR 0133). One token past it is refused loudly.
+INSERT INTO pdc SELECT 99, trim(repeat('alpha ', 1048576));
+SELECT count(*) AS over_ceiling_doc_absent FROM pdc WHERE id = 99;
+-- 65,536 occurrences of one term, the old ceiling plus one, are accepted. They are also
+-- H7/#47's tf-wrap shape -- 65536 wrapped a uint16 tf to 0, accepting a document the
+-- index could not find -- which the uint32 counters now exclude (sql/68 pins its tf
+-- after a seal).
+INSERT INTO pdc SELECT 96, trim(repeat('wrapq ', 65536));
+SELECT array_agg(id ORDER BY id) AS old_ceiling_plus_one_found FROM pdc WHERE body @@@ 'wrapq';
 
--- Just inside the cap IS accepted, provided no single entry gets too big — so spread the
--- tokens over distinct terms. 65000 distinct 8-byte stems is ~1.5 MB of pending records,
--- roughly 200 parts, which is also the deepest spanning case in the suite.
+-- A document of many distinct terms. 65000 distinct 8-byte stems is ~1.5 MB of pending
+-- records, roughly 200 parts.
 INSERT INTO pdc SELECT 98, (SELECT string_agg('tk'||lpad(g::text,6,'0'), ' ')
                             FROM generate_series(1, 65000) g);
 SELECT array_agg(id ORDER BY id) AS deep_span_first FROM pdc WHERE body @@@ 'tk000001';
 SELECT array_agg(id ORDER BY id) AS deep_span_last  FROM pdc WHERE body @@@ 'tk065000';
 SELECT array_agg(id ORDER BY id) AS deep_span_mid   FROM pdc WHERE body @@@ 'tk032500';
 
--- (2) One (field, term) entry with its position blob must fit a page: an entry's term
--- bytes and positions are contiguous, so this one genuinely cannot be split. Reachable
--- with a high-MULTIPLICITY term rather than a long document -- 20000 occurrences of one
--- term encode to a position blob past a page. Note this fires BEFORE limit (1) is
--- relevant: the two limits catch different shapes, repeated vs distinct.
+-- (2) One (field, term) entry with its position blob used to have to fit a page, so
+-- 20000 occurrences of one term -- a position blob past a page -- were refused at INSERT
+-- while CREATE INDEX indexed the same row. Since v9 such an entry is written as several
+-- same-term pieces (ADR 0131), so the row is ACCEPTED and found; sql/159 covers the
+-- piece layout, scoring and phrases.
 INSERT INTO pdc SELECT 97, trim(repeat('gamma ', 20000));
-SELECT count(*) AS oversize_entry_absent FROM pdc WHERE id = 97;
+SELECT count(*) AS oversize_entry_present FROM pdc WHERE id = 97;
+SELECT array_agg(id ORDER BY id) AS oversize_entry_found FROM pdc WHERE body @@@ 'gamma';
 
--- The index is still healthy after both refusals.
+-- The index is still healthy after the refusal and the split entry.
 SELECT array_agg(id ORDER BY id) AS healthy_after_refusals FROM pdc WHERE body @@@ 'wr00380';
 
 RESET enable_seqscan;

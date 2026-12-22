@@ -36,6 +36,9 @@
 -- so sql/148 can show where a cancel takes effect in a single session.
 -- bm25_native.debug_cancel_after is the fifth, PGC_SUSET with it: a work-unit
 -- threshold that holds such a cancel back so it lands mid-loop (sql/66, sql/80).
+-- bm25_native.debug_fail_append_part (ADR 0132) is the sixth, PGC_SUSET with them: it
+-- makes an INSERT fail partway through its pending append, leaving the first records of
+-- a document on the shared chain, so sql/160 can test an incomplete document.
 --
 -- The census below is the point of this section, not scenery: it is the only place
 -- that fails when a new bm25_native.* GUC lands at the wrong context, which is

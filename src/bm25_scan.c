@@ -822,6 +822,8 @@ bm25_rescan_parse_jsonb(IndexScanDesc scan, BM25ScanOpaque so, Jsonb *jb)
     BM25FieldConfig       fields[BM25_MAX_FIELDS];
     uint32                field_count = 0;
     BM25Query            *leaves[BM25_QUERY_MAX_LEAVES];
+    BM25AnalyzerConfig    cfg;
+    MemoryContext         oldcxt;
 
     bm25_meta_read(scan->indexRelation, &meta);
     if (meta.field_config_blkno != InvalidBlockNumber)
@@ -831,7 +833,13 @@ bm25_rescan_parse_jsonb(IndexScanDesc scan, BM25ScanOpaque so, Jsonb *jb)
         field_count = fhdr.field_count;
     }
 
-    so->qtree = bm25_query_parse(jb, fields, field_count, so->scanctx);
+    /* Resolved in scanctx because the catalog lookups allocate and the caller's context
+     * is the per-query one: a parameterized rescan would leak there once per outer row. */
+    oldcxt = MemoryContextSwitchTo(so->scanctx);
+    bm25_analyzer_config(scan->indexRelation, &cfg);
+    MemoryContextSwitchTo(oldcxt);
+
+    so->qtree = bm25_query_parse(jb, &cfg, fields, field_count, so->scanctx);
 
     {
         int nleaves = bm25_query_flatten(so->qtree, leaves, BM25_QUERY_MAX_LEAVES);
@@ -876,11 +884,10 @@ bm25_rescan_parse_jsonb(IndexScanDesc scan, BM25ScanOpaque so, Jsonb *jb)
          * raw text to the plain text scorer, so the multi-token check in the tree path
          * (bm25_scan_build_ranking_exhaustive's leaf loop) never sees a single-leaf
          * TERM query. Checked here instead, which is also the earliest point it can be:
-         * scan->indexRelation gives the analyzer, and erroring now costs nothing
+         * the analyzer is already resolved for the parse, and erroring now costs nothing
          * downstream. */
         if (so->qtree->kind == BM25Q_TERM)
         {
-            BM25AnalyzerConfig  tcfg;
             BM25Token          *ttoks;
             int                 ntok;
             MemoryContext       tcxt = AllocSetContextCreate(CurrentMemoryContext,
@@ -888,8 +895,7 @@ bm25_rescan_parse_jsonb(IndexScanDesc scan, BM25ScanOpaque so, Jsonb *jb)
                                                              ALLOCSET_SMALL_SIZES);
             MemoryContext       told = MemoryContextSwitchTo(tcxt);
 
-            bm25_analyzer_config(scan->indexRelation, &tcfg);
-            ntok = bm25_analyze(&tcfg, so->qterm, so->qtermlen, &ttoks);
+            ntok = bm25_analyze_query(&cfg, so->qterm, so->qtermlen, &ttoks);
             MemoryContextSwitchTo(told);
 
             if (ntok > 1)
@@ -1530,7 +1536,7 @@ bm25_load_if_needed(IndexScanDesc scan)
 
     /* Same analyzer as the index/build/insert paths: stem the query term so it
      * matches the STEMMED postings the segment stored. */
-    ntok = bm25_analyze(&qcfg, so->qterm, so->qtermlen, &toks);
+    ntok = bm25_analyze_query(&qcfg, so->qterm, so->qtermlen, &toks);
     if (ntok == 0)
     {
         MemoryContextSwitchTo(oldctx);
